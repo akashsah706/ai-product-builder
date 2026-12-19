@@ -1,75 +1,145 @@
-# React + TypeScript + Vite
+# AI Product Builder & Preview Studio
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+An AI-powered website builder that transforms text prompts into website designs and HTML code. Generate, preview, edit, save, and manage website projects in one workspace.
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **AI Website Generation:** Generate websites using natural language prompts.
+- **Live Preview:** Preview generated websites instantly.
+- **Responsive Preview:** Switch between Desktop, Tablet, and Mobile views.
+- **Code Editor:** View and edit generated HTML.
+- **Project Management:** Save, update, search, preview, and delete projects.
+- **Project History:** Access previously generated websites.
+- **Dashboard:** View project statistics and recent projects.
+- **Dark & Light Mode:** Switch between themes.
+- **Settings:** Manage workspace preferences and notifications.
+- **Database Integration:** Store projects in MongoDB Atlas.
 
-## React Compiler
+## Tech Stack
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### Frontend
+- React
+- TypeScript
+- Tailwind CSS
+- React Router
+- Lucide React
+- Vite
 
-## Expanding the ESLint configuration
+### Backend
+- Node.js
+- Express.js
+- MongoDB
+- Mongoose
+- Groq AI API
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+## Project Structure
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```text
+ai-product-builder/
+├── backend/
+│   ├── models/
+│   │   └── Project.js
+│   ├── .gitignore
+│   ├── package.json
+│   └── server.js
+│
+├── public/
+├── src/
+│   ├── components/
+│   ├── context/
+│   ├── pages/
+│   ├── assets/
+│   ├── App.tsx
+│   └── index.css
+│
+├── .gitignore
+├── package.json
+└── README.md
 ```
 
-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
+## Installation & Setup
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+### 1. Clone the Repository
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```bash
+git clone https://github.com/akashsah706/ai-product-builder.git
+cd ai-product-builder
 ```
+
+### 2. Install Frontend Dependencies
+
+```bash
+npm install
+```
+
+### 3. Install Backend Dependencies
+
+```bash
+cd backend
+npm install
+```
+
+### 4. Configure Environment Variables
+
+Create a `.env` file inside the `backend` folder.
+
+```env
+PORT=5000
+GROQ_API_KEY=your_groq_api_key
+MONGODB_URI=your_mongodb_connection_string
+```
+
+Never share or commit your API keys or database credentials.
+
+### 5. Start the Backend
+
+From the backend folder:
+
+```bash
+npm run dev
+```
+
+Backend runs at:
+
+`http://localhost:5000`
+
+### 6. Start the Frontend
+
+Open another terminal in the project root:
+
+```bash
+npm run dev
+```
+
+Frontend runs at the local URL displayed by Vite, usually:
+
+`http://localhost:5173`
+
+## Backend API
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/health` | Check backend status |
+| POST | `/api/generate` | Generate a website using AI |
+| GET | `/api/projects` | Get all saved projects |
+| POST | `/api/projects` | Save a new project |
+| PUT | `/api/projects/:id` | Update a project |
+| DELETE | `/api/projects/:id` | Delete a project |
+
+## Future Improvements
+
+- User authentication and authorization
+- More website templates
+- Advanced visual editing
+- Export options
+- Production deployment
+
+## Author
+
+**Akash Sah**
+
+GitHub: [@akashsah706](https://github.com/akashsah706)
+
+## License
+
+This project is currently developed for learning and portfolio purposes.
