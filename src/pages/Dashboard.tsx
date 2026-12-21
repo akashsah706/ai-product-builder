@@ -29,13 +29,21 @@ interface ApiResponse {
   projects?: Project[];
 }
 
-const API_URL = "http://localhost:5000/api/projects";
+const API_URL = (
+  import.meta.env.VITE_API_URL || "http://localhost:5000"
+).replace(/\/+$/, "");
 
-async function readApiResponse(response: Response): Promise<ApiResponse> {
+const PROJECTS_URL = `${API_URL}/api/projects`;
+
+async function readApiResponse(
+  response: Response
+): Promise<ApiResponse> {
   const contentType = response.headers.get("content-type");
 
   if (!contentType?.includes("application/json")) {
-    throw new Error("Invalid server response. Please try again.");
+    throw new Error(
+      "Invalid server response. Please try again."
+    );
   }
 
   return (await response.json()) as ApiResponse;
@@ -43,7 +51,7 @@ async function readApiResponse(response: Response): Promise<ApiResponse> {
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof TypeError) {
-    return "Backend server se connection nahi ho pa raha. Please check whether your backend is running.";
+    return "Backend server se connection nahi ho pa raha. Please check your backend server.";
   }
 
   if (error instanceof Error) {
@@ -51,6 +59,22 @@ function getErrorMessage(error: unknown): string {
   }
 
   return "Something went wrong. Please try again.";
+}
+
+function isValidProject(value: unknown): value is Project {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const project = value as Record<string, unknown>;
+
+  return (
+    typeof project._id === "string" &&
+    typeof project.title === "string" &&
+    typeof project.prompt === "string" &&
+    typeof project.html === "string" &&
+    typeof project.createdAt === "string"
+  );
 }
 
 function Dashboard() {
@@ -61,23 +85,31 @@ function Dashboard() {
   const [error, setError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
 
+  // Fetch Projects
   useEffect(() => {
     const controller = new AbortController();
 
     const loadProjects = async () => {
       try {
-        const response = await fetch(API_URL, {
+        const response = await fetch(PROJECTS_URL, {
           signal: controller.signal,
         });
 
         const data = await readApiResponse(response);
 
         if (!response.ok || !data.success) {
-          throw new Error(data.message || "Unable to load projects.");
+          throw new Error(
+            data.message || "Unable to load projects."
+          );
         }
 
-        if (!Array.isArray(data.projects)) {
-          throw new Error("Invalid projects data received.");
+        if (
+          !Array.isArray(data.projects) ||
+          !data.projects.every(isValidProject)
+        ) {
+          throw new Error(
+            "Invalid projects data received from server."
+          );
         }
 
         setProjects(data.projects);
@@ -100,12 +132,14 @@ function Dashboard() {
     };
   }, [reloadKey]);
 
+  // Retry Loading
   const handleRetry = () => {
     setIsLoading(true);
     setError("");
     setReloadKey((previous) => previous + 1);
   };
 
+  // Format Date
   const formatDate = (date: string) => {
     const parsedDate = new Date(date);
 
@@ -120,6 +154,7 @@ function Dashboard() {
     });
   };
 
+  // Dashboard Statistics
   const stats = [
     {
       title: "Total Projects",
@@ -129,27 +164,26 @@ function Dashboard() {
     },
     {
       title: "AI Generations",
-      value: projects.length,
+      value: "—",
       icon: Sparkles,
-      description: "Generated projects",
+      description: "Generation tracking coming soon",
     },
     {
       title: "Code Exports",
-      value: 0,
+      value: "—",
       icon: Code2,
-      description: "Track your exports",
+      description: "Export tracking coming soon",
     },
     {
       title: "Time Saved",
-      value: `${projects.length * 2}h`,
+      value: "—",
       icon: Clock,
-      description: "Estimated time saved",
+      description: "Time tracking coming soon",
     },
   ];
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-8 pb-10">
-
       {/* Page Heading */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
@@ -167,6 +201,7 @@ function Dashboard() {
         </div>
 
         <button
+          type="button"
           onClick={() => navigate("/builder")}
           className="flex items-center justify-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-purple-700"
         >
@@ -175,7 +210,7 @@ function Dashboard() {
         </button>
       </div>
 
-      {/* Stats */}
+      {/* Statistics */}
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
         {stats.map((stat) => {
           const Icon = stat.icon;
@@ -196,7 +231,7 @@ function Dashboard() {
                   </h2>
                 </div>
 
-                <div className="rounded-xl bg-purple-linearxt-purple-600 dark:bg-purple-500/10 dark:text-purple-400">
+                <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-purple-100 text-purple-600 dark:bg-purple-500/10 dark:text-purple-400">
                   <Icon size={23} />
                 </div>
               </div>
@@ -225,11 +260,13 @@ function Dashboard() {
             </h2>
 
             <p className="mt-3 text-sm leading-6 text-purple-100">
-              Describe your idea and let AI generate a website for your next project.
+              Describe your idea and let AI generate a website for your next
+              project.
             </p>
           </div>
 
           <button
+            type="button"
             onClick={() => navigate("/builder")}
             className="flex shrink-0 items-center gap-2 rounded-xl bg-white px-5 py-3 font-semibold text-purple-700 transition hover:bg-purple-50"
           >
@@ -253,6 +290,7 @@ function Dashboard() {
           </div>
 
           <button
+            type="button"
             onClick={() => navigate("/history")}
             className="flex items-center gap-2 text-sm font-semibold text-purple-600 hover:text-purple-700 dark:text-purple-400"
           >
@@ -292,6 +330,7 @@ function Dashboard() {
             </p>
 
             <button
+              type="button"
               onClick={handleRetry}
               className="mt-5 inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700"
             >
@@ -317,6 +356,7 @@ function Dashboard() {
             </p>
 
             <button
+              type="button"
               onClick={() => navigate("/builder")}
               className="mt-5 rounded-xl bg-purple-600 px-5 py-3 text-sm font-semibold text-white hover:bg-purple-700"
             >
@@ -358,6 +398,7 @@ function Dashboard() {
                   </span>
 
                   <button
+                    type="button"
                     onClick={() =>
                       navigate("/builder", {
                         state: { project },
