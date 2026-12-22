@@ -1,23 +1,26 @@
 # AI Product Builder & Preview Studio
 
-An AI-powered website builder that transforms text prompts into website designs and HTML code. Generate, preview, edit, save, and manage website projects in one workspace.
+An AI-powered website builder that transforms natural language prompts into website designs and HTML code. Generate, preview, edit, save, and manage website projects in one workspace.
 
 ## Features
 
 - **AI Website Generation:** Generate websites using natural language prompts.
 - **Live Preview:** Preview generated websites instantly.
 - **Responsive Preview:** Switch between Desktop, Tablet, and Mobile views.
-- **Code Editor:** View and edit generated HTML.
-- **Project Management:** Save, update, search, preview, and delete projects.
+- **Code Editor:** View and edit generated HTML code.
+- **Project Management:** Save, update, search, preview, and delete website projects.
 - **Project History:** Access previously generated websites.
 - **Dashboard:** View project statistics and recent projects.
-- **Dark & Light Mode:** Switch between themes.
+- **Dark & Light Mode:** Switch between workspace themes.
 - **Settings:** Manage workspace preferences and notifications.
-- **Database Integration:** Store projects in MongoDB Atlas.
+- **Database Integration:** Store and manage projects using MongoDB Atlas.
+- **Automatic Image Integration:** Search for relevant images based on website content.
+- **Image Search Fallback:** Try alternative search terms and image sources when an image is unavailable.
 
 ## Tech Stack
 
 ### Frontend
+
 - React
 - TypeScript
 - Tailwind CSS
@@ -26,11 +29,31 @@ An AI-powered website builder that transforms text prompts into website designs 
 - Vite
 
 ### Backend
+
 - Node.js
 - Express.js
 - MongoDB
 - Mongoose
 - Groq AI API
+
+### Image Sources
+
+- Openverse
+- Wikimedia Commons
+
+## Image Integration
+
+The application includes an automatic image search system that helps generated websites display images relevant to their content.
+
+- Searches for images using descriptions generated for website content.
+- Uses Openverse as an image source.
+- Uses Wikimedia Commons as an alternative image source.
+- Supports automatic image loading in generated websites.
+- Uses image caching to reduce repeated searches.
+- Attempts alternative search terms when an exact search does not return an image.
+- Includes retry attempts for image requests.
+
+**Note:** Image availability and relevance depend on the search results and availability of external image sources. Some searches may not return a suitable image.
 
 ## Project Structure
 
@@ -121,8 +144,10 @@ Frontend runs at the local URL displayed by Vite, usually:
 |---|---|---|
 | GET | `/api/health` | Check backend status |
 | POST | `/api/generate` | Generate a website using AI |
+| GET | `/api/images?query=...` | Search for relevant images |
 | GET | `/api/projects` | Get all saved projects |
 | POST | `/api/projects` | Save a new project |
+| GET | `/api/projects/:id` | Get a specific project |
 | PUT | `/api/projects/:id` | Update a project |
 | DELETE | `/api/projects/:id` | Delete a project |
 
@@ -131,7 +156,8 @@ Frontend runs at the local URL displayed by Vite, usually:
 - User authentication and authorization
 - More website templates
 - Advanced visual editing
-- Export options
+- Improved image search and relevance
+- Additional export options
 - Production deployment
 
 ## Author
@@ -142,4 +168,4 @@ GitHub: [@akashsah706](https://github.com/akashsah706)
 
 ## License
 
-This project is currently developed for learning and portfolio purposes.
+No license has been added yet.
