@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const Groq = require("groq-sdk");
@@ -10,28 +9,43 @@ const Project = require("./models/Project");
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Groq AI Client
 const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
   : null;
 
-// Middleware
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
-// Check MongoDB connection
+// ==================================================
+// CONFIGURATION
+// ==================================================
+
+const MAX_IMAGE_QUERIES_PER_WEBSITE = 30;
+const IMAGE_CACHE_TTL = 24 * 60 * 60 * 1000;
+const MAX_IMAGE_RETRIES = 2;
+
+const openverseCache = new Map();
+const commonsCache = new Map();
+
+// ==================================================
+// DATABASE CHECK
+// ==================================================
+
 const checkDatabase = (req, res, next) => {
   if (mongoose.connection.readyState !== 1) {
     return res.status(503).json({
       success: false,
-      message: "Database is currently unavailable. Please try again later.",
+      message: "Database is currently unavailable.",
     });
   }
 
   next();
 };
 
-// Home Route
+// ==================================================
+// BASIC ROUTES
+// ==================================================
+
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -39,246 +53,801 @@ app.get("/", (req, res) => {
   });
 });
 
-// Health Check Route
 app.get("/api/health", (req, res) => {
   res.json({
     success: true,
     message: "Backend server is working!",
     database:
-      mongoose.connection.readyState === 1
-        ? "Connected"
-        : "Disconnected",
+      mongoose.connection.readyState === 1 ? "Connected" : "Disconnected",
     ai: groq ? "Configured" : "Not configured",
   });
 });
 
-// Website Generation System Prompt
+// ==================================================
+// IMAGE HELPERS
+// ==================================================
+
+const cleanMetadata = (value) => {
+  if (!value) return "";
+
+  return String(value)
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .trim();
+};
+
+const getCachedImage = (cache, key) => {
+  const cached = cache.get(key);
+
+  if (cached && Date.now() - cached.savedAt < IMAGE_CACHE_TTL) {
+    return cached.image;
+  }
+
+  if (cached) {
+    cache.delete(key);
+  }
+
+  return null;
+};
+
+const saveCachedImage = (cache, key, image) => {
+  cache.set(key, {
+    image,
+    savedAt: Date.now(),
+  });
+};
+
+// ==================================================
+// PEXELS IMAGE SEARCH
+// ==================================================
+
+const searchPexels = async (query) => {
+  if (!process.env.PEXELS_API_KEY) return null;
+
+  try {
+    const response = await fetch(
+      "https://api.pexels.com/v1/search?per_page=1&query=" +
+        encodeURIComponent(query),
+      {
+        headers: { Authorization: process.env.PEXELS_API_KEY },
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+
+    if (!response.ok) {
+      console.warn("Pexels status:", response.status);
+      return null;
+    }
+
+    const photo = (await response.json()).photos?.[0];
+    if (!photo) return null;
+
+    return {
+      url: photo.src.large,
+      thumbnail: photo.src.medium,
+      title: photo.alt || query,
+      creator: photo.photographer,
+      license: "Pexels License",
+      licenseVersion: "",
+      licenseUrl: "https://www.pexels.com/license/",
+      sourceUrl: photo.url,
+      provider: "Pexels",
+    };
+  } catch (error) {
+    console.warn("Pexels error:", error.message);
+    return null;
+  }
+};
+
+// ==================================================
+// OPENVERSE IMAGE SEARCH
+// ==================================================
+
+const searchOpenverseOnly = async (query) => {
+  const cacheKey = query.toLowerCase();
+  const cached = getCachedImage(openverseCache, cacheKey);
+
+  if (cached) return cached;
+
+  const url = new URL("https://api.openverse.org/v1/images/");
+
+  url.searchParams.set("q", query);
+  url.searchParams.set("page_size", "10");
+  url.searchParams.set("license", "cc0,pdm");
+
+  const controller = new AbortController();
+
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 12000);
+
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      console.warn(`Openverse returned ${response.status}: ${query}`);
+      return null;
+    }
+
+    const data = await response.json();
+
+    const results = Array.isArray(data.results) ? data.results : [];
+
+    const item = results.find((result) => {
+      return typeof result.url === "string" && /^https:\/\//i.test(result.url);
+    });
+
+    if (!item) {
+      console.warn("Openverse found no usable image:", query);
+      return null;
+    }
+
+    const image = {
+      url: item.url,
+      thumbnail: item.thumbnail || item.url,
+      title: item.title || query,
+      creator: item.creator || "",
+      license: item.license || "",
+      licenseVersion: item.license_version || "",
+      licenseUrl: item.license_url || "",
+      sourceUrl: item.foreign_landing_url || "",
+      provider: "Openverse",
+    };
+
+    saveCachedImage(openverseCache, cacheKey, image);
+
+    return image;
+  } catch (error) {
+    console.warn("Openverse search error:", error.message);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+// ==================================================
+// WIKIMEDIA COMMONS IMAGE SEARCH
+// ==================================================
+
+const searchWikimediaCommons = async (query) => {
+  const cacheKey = query.toLowerCase();
+  const cached = getCachedImage(commonsCache, cacheKey);
+
+  if (cached) return cached;
+
+  const url = new URL("https://commons.wikimedia.org/w/api.php");
+
+  url.searchParams.set("action", "query");
+  url.searchParams.set("generator", "search");
+  url.searchParams.set("gsrsearch", query);
+  url.searchParams.set("gsrnamespace", "6");
+  url.searchParams.set("gsrlimit", "10");
+  url.searchParams.set("prop", "imageinfo");
+  url.searchParams.set("iiprop", "url|extmetadata|mime");
+  url.searchParams.set("iiurlwidth", "1000");
+  url.searchParams.set("format", "json");
+  url.searchParams.set("origin", "*");
+
+  const controller = new AbortController();
+
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 15000);
+
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "AIProductBuilder/1.0 (website image search)",
+      },
+    });
+
+    if (!response.ok) {
+      console.warn("Wikimedia returned status:", response.status);
+      return null;
+    }
+
+    const data = await response.json();
+
+    const pages = Object.values(data.query?.pages || {});
+
+    const page = pages.find((item) => {
+      const info = item.imageinfo?.[0];
+
+      return (
+        info &&
+        typeof info.url === "string" &&
+        /^https:\/\//i.test(info.url) &&
+        /^image\/(jpeg|png|webp|gif)$/i.test(info.mime || "")
+      );
+    });
+
+    if (!page) {
+      console.warn("Wikimedia found no usable image:", query);
+      return null;
+    }
+
+    const info = page.imageinfo[0];
+    const metadata = info.extmetadata || {};
+
+    const image = {
+      url: info.thumburl || info.url,
+      thumbnail: info.thumburl || info.url,
+      title:
+        cleanMetadata(metadata.ObjectName?.value) ||
+        page.title.replace(/^File:/, ""),
+      creator: cleanMetadata(
+        metadata.Artist?.value || metadata.Credit?.value || info.user || "",
+      ),
+      license: cleanMetadata(metadata.LicenseShortName?.value || ""),
+      licenseVersion: "",
+      licenseUrl: cleanMetadata(metadata.LicenseUrl?.value || ""),
+      sourceUrl:
+        info.descriptionurl ||
+        "https://commons.wikimedia.org/wiki/" +
+          encodeURIComponent(page.title.replace(/ /g, "_")),
+      provider: "Wikimedia Commons",
+    };
+
+    saveCachedImage(commonsCache, cacheKey, image);
+
+    return image;
+  } catch (error) {
+    console.warn("Wikimedia search error:", error.message);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+// ==================================================
+// SMART SEARCH QUERY GENERATOR
+// ==================================================
+
+const buildImageSearchQueries = (query) => {
+  const original = String(query || "")
+    .trim()
+    .slice(0, 160);
+
+  const stopWords = new Set(
+    (
+      "a an the with on in at of for and or by from showing featuring " +
+      "image photo picture view beautiful amazing large small big fresh " +
+      "delicious tasty premium modern professional high quality front " +
+      "side close up three quarter top down"
+    ).split(" "),
+  );
+
+  const words = original
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, " ")
+    .split(/\s+/)
+    .filter((word) => word && !stopWords.has(word));
+
+  const candidates = [
+    original,
+    words.join(" "),
+    words.slice(0, 2).join(" "),
+    words.slice(-2).join(" "),
+  ];
+
+  return [...new Set(candidates.filter((item) => item.length >= 2))];
+};
+
+// ==================================================
+// AUTOMATIC IMAGE PROVIDER FALLBACK
+// ==================================================
+
+const searchOpenverseImage = async (query) => {
+  for (const searchQuery of buildImageSearchQueries(query)) {
+    console.log("Trying image search:", searchQuery);
+
+    const image =
+      (await searchPexels(searchQuery)) ||
+      (await searchOpenverseOnly(searchQuery)) ||
+      (await searchWikimediaCommons(searchQuery));
+
+    if (image) {
+      console.log(`Image found (${image.provider}):`, searchQuery);
+      return image;
+    }
+  }
+
+  console.warn("No image found after all fallback searches:", query);
+  return null;
+};
+
+// ==================================================
+// IMAGE API
+// ==================================================
+
+app.get("/api/images", async (req, res) => {
+  try {
+    const query =
+      typeof req.query.query === "string" ? req.query.query.trim() : "";
+
+    if (!query) {
+      return res.status(400).json({
+        success: false,
+        message: "Image search query is required.",
+      });
+    }
+
+    if (query.length > 160) {
+      return res.status(400).json({
+        success: false,
+        message: "Image search query is too long.",
+      });
+    }
+
+    const image = await searchOpenverseImage(query);
+
+    return res.json({
+      success: true,
+      image,
+      provider: image?.provider || null,
+    });
+  } catch (error) {
+    console.error("Image API error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to search for an image.",
+    });
+  }
+});
+
+// ==================================================
+// HTML ATTRIBUTE HELPERS
+// ==================================================
+
+const escapeAttribute = (value) => {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+};
+
+// ==================================================
+// STATIC IMAGE LOADER
+// ==================================================
+
+const addRelevantImages = async (html) => {
+  const imageTags = [...html.matchAll(/<img\b[^>]*>/gi)];
+  const queries = [];
+
+  for (const match of imageTags) {
+    const queryMatch = match[0].match(
+      /\bdata-image-query\s*=\s*(["'])(.*?)\1/i,
+    );
+
+    if (queryMatch && queryMatch[2].trim()) {
+      queries.push(queryMatch[2].trim());
+    }
+  }
+
+  const uniqueQueries = [
+    ...new Map(queries.map((query) => [query.toLowerCase(), query])).values(),
+  ].slice(0, MAX_IMAGE_QUERIES_PER_WEBSITE);
+
+  const imageResults = new Map();
+
+  for (const query of uniqueQueries) {
+    const image = await searchOpenverseImage(query);
+    imageResults.set(query.toLowerCase(), image);
+  }
+
+  return html.replace(/<img\b[^>]*>/gi, (tag) => {
+    const queryMatch = tag.match(/\bdata-image-query\s*=\s*(["'])(.*?)\1/i);
+
+    if (!queryMatch) return tag;
+
+    const query = queryMatch[2].trim();
+    const image = imageResults.get(query.toLowerCase());
+
+    if (!image) return tag;
+
+    let updated = tag;
+    const imageUrl = escapeAttribute(image.url);
+
+    if (/\bsrc\s*=\s*(["']).*?\1/i.test(updated)) {
+      updated = updated.replace(
+        /\bsrc\s*=\s*(["']).*?\1/i,
+        `src="${imageUrl}"`,
+      );
+    } else {
+      updated = updated.replace(/^<img\b/i, `<img src="${imageUrl}"`);
+    }
+
+    updated = updated.replace(/\sdata-image-query\s*=\s*(["']).*?\1/i, "");
+
+    updated = updated.replace(
+      />$/,
+      ` data-image-source="${escapeAttribute(
+        image.sourceUrl,
+      )}" data-image-creator="${escapeAttribute(
+        image.creator,
+      )}" data-image-license="${escapeAttribute(
+        image.license,
+      )}" data-image-license-url="${escapeAttribute(
+        image.licenseUrl,
+      )}" data-image-provider="${escapeAttribute(image.provider)}">`,
+    );
+
+    if (!/\balt\s*=/i.test(updated)) {
+      updated = updated.replace(
+        /^<img\b/i,
+        `<img alt="${escapeAttribute(image.title)}"`,
+      );
+    }
+
+    return updated;
+  });
+};
+
+// ==================================================
+// DYNAMIC IMAGE LOADER
+// ==================================================
+
+const injectDynamicImageLoader = (html, backendBaseUrl) => {
+  const script = `
+<script>
+(function () {
+  "use strict";
+
+  const API_BASE = ${JSON.stringify(backendBaseUrl)};
+  const MAX_QUERIES = ${MAX_IMAGE_QUERIES_PER_WEBSITE};
+  const MAX_RETRIES = ${MAX_IMAGE_RETRIES};
+
+  const processedImages = new WeakSet();
+  const imageCache = new Map();
+  const searchedQueries = new Set();
+
+  function loadImage(img) {
+    if (!(img instanceof HTMLImageElement)) return;
+
+    const query = img.getAttribute("data-image-query");
+
+    if (!query || !query.trim()) return;
+    if (processedImages.has(img)) return;
+
+    const cleanQuery = query.trim().slice(0, 160);
+    const cacheKey = cleanQuery.toLowerCase();
+
+    if (!imageCache.has(cacheKey)) {
+      if (
+        !searchedQueries.has(cacheKey) &&
+        searchedQueries.size >= MAX_QUERIES
+      ) {
+        console.warn("Image query limit reached:", cleanQuery);
+        return;
+      }
+
+      searchedQueries.add(cacheKey);
+
+      const request = (async function () {
+        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+          try {
+            const response = await fetch(
+              API_BASE +
+              "/api/images?query=" +
+              encodeURIComponent(cleanQuery),
+              { method: "GET", mode: "cors" }
+            );
+
+            if (!response.ok) {
+              throw new Error("Image request failed: " + response.status);
+            }
+
+            const data = await response.json();
+
+            if (data && data.success && data.image && data.image.url) {
+              return data.image;
+            }
+          } catch (error) {
+            console.warn(
+              "Image loading attempt failed:",
+              attempt + 1,
+              error.message
+            );
+          }
+
+          if (attempt < MAX_RETRIES) {
+            await new Promise(function (resolve) {
+              setTimeout(resolve, 1000 * (attempt + 1));
+            });
+          }
+        }
+
+        return null;
+      })();
+
+      imageCache.set(cacheKey, request);
+    }
+
+    processedImages.add(img);
+
+    imageCache.get(cacheKey).then(function (image) {
+      if (!image || !image.url) {
+        console.warn("No image available for:", cleanQuery);
+        return;
+      }
+
+      img.src = image.url;
+
+      if (!img.getAttribute("alt")) {
+        img.alt = image.title || cleanQuery;
+      }
+
+      const details = {
+        "data-image-creator": image.creator,
+        "data-image-license": image.license,
+        "data-image-license-url": image.licenseUrl,
+        "data-image-source": image.sourceUrl,
+        "data-image-provider": image.provider
+      };
+
+      Object.keys(details).forEach(function (name) {
+        if (details[name]) img.setAttribute(name, details[name]);
+      });
+
+      img.removeAttribute("data-image-query");
+    });
+  }
+
+  function scanImages(root) {
+    if (!root) return;
+
+    if (
+      root instanceof HTMLImageElement &&
+      root.hasAttribute("data-image-query")
+    ) {
+      loadImage(root);
+    }
+
+    if (root.querySelectorAll) {
+      root.querySelectorAll("img[data-image-query]").forEach(loadImage);
+    }
+  }
+
+  function startImageLoader() {
+    scanImages(document);
+
+    const observer = new MutationObserver(function (mutations) {
+      mutations.forEach(function (mutation) {
+        if (mutation.type === "childList") {
+          mutation.addedNodes.forEach(function (node) {
+            if (node.nodeType === 1) {
+              scanImages(node);
+            }
+          });
+        }
+
+        if (
+          mutation.type === "attributes" &&
+          mutation.target instanceof HTMLImageElement
+        ) {
+          loadImage(mutation.target);
+        }
+      });
+    });
+
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-image-query"]
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startImageLoader, {
+      once: true
+    });
+  } else {
+    startImageLoader();
+  }
+})();
+</script>
+`;
+
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, script + "\n</body>");
+  }
+
+  return html + script;
+};
+
+// ==================================================
+// AI WEBSITE GENERATION PROMPT
+// ==================================================
+
 const systemPrompt = `
 You are a senior frontend developer, UI/UX designer and JavaScript engineer.
 
-Your task is to create a complete, polished, responsive and FUNCTIONAL website based on the user's description.
+Create a complete, polished, responsive and functional website based on the user's description.
 
-IMPORTANT:
-Do not create only a visual mockup.
-Create a working website with real frontend interactions.
-
-==================================================
-1. OUTPUT REQUIREMENTS
-==================================================
-
+OUTPUT:
 1. Return a complete HTML5 document starting with <!DOCTYPE html>.
-2. Include all CSS inside a <style> tag.
-3. Include JavaScript inside a <script> tag.
-4. Use semantic HTML elements.
-5. Use clean, modern and professional UI design.
-6. Make the website responsive on desktop, tablet and mobile.
-7. Use appropriate typography, spacing, colors and hover effects.
-8. Use realistic sample content and data.
-9. Use accessible labels and meaningful button text.
-10. Every visible button, link and interactive control must work.
-11. Never create buttons that do nothing.
-12. Avoid placeholder links such as href="#" without implementing navigation.
-13. Do not leave unfinished sections or TODO comments.
-14. Avoid unnecessary dependencies and external JavaScript libraries.
-15. Use vanilla JavaScript.
-16. Make sure JavaScript selectors match actual HTML elements.
-17. Avoid duplicate IDs and undefined variables.
-18. Display useful feedback when users interact.
-19. Prefer inline messages, modals and toast notifications over alert().
-20. Do not include explanations or Markdown code fences.
+2. Put CSS inside a style tag.
+3. Put JavaScript inside a script tag.
+4. Use semantic HTML.
+5. Make the website responsive on desktop, tablet and mobile.
+6. Use vanilla JavaScript.
+7. Do not use Markdown code fences or explanations.
+8. Every visible button, link and interactive control must work.
+9. Do not leave TODO comments or unfinished sections.
+10. Use realistic content and data.
 
-==================================================
-2. CRITICAL: SANDBOXED IFRAME COMPATIBILITY
-==================================================
+SANDBOX COMPATIBILITY:
 
-Your generated website runs inside an iframe with:
-
+The website runs inside:
 sandbox="allow-scripts allow-forms allow-modals"
 
-The iframe does NOT have allow-same-origin.
+NEVER use:
+- localStorage
+- sessionStorage
+- document.cookie
+- window.parent
+- window.top
+- window.open()
+- target="_blank"
 
-This means the generated website has an opaque origin.
+Use normal JavaScript variables, arrays and objects for application state.
 
-STRICT RULES:
+JAVASCRIPT RELIABILITY:
 
-1. NEVER access localStorage.
-2. NEVER access sessionStorage.
-3. NEVER access document.cookie.
-4. NEVER assume browser storage is available.
-5. NEVER access window.parent.
-6. NEVER access window.top.
-7. NEVER access the parent document.
-8. NEVER attempt to access the parent application's state.
-9. NEVER use window.open().
-10. NEVER use target="_blank".
-11. Do not depend on same-origin permissions.
-12. Do not depend on external communication with the parent application.
+- Initialize scripts safely.
+- Check elements before attaching event listeners.
+- Use addEventListener.
+- Use type="button" for normal buttons.
+- Use type="submit" for forms.
+- Prevent default form submission when needed.
+- Keep independent features from breaking one another.
+- Add image fallback behavior.
+- Make navigation, forms, search, filters and modals functional.
+- Do not use inline onclick attributes.
 
-STATE MANAGEMENT:
+IMAGE REQUIREMENTS — CRITICAL:
 
-Use normal JavaScript variables, arrays and objects to maintain application state.
+Every meaningful content image MUST use an img element with a descriptive data-image-query attribute.
+
+This includes:
+- Hero images
+- Product images
+- Food images
+- Category images
+- Gallery images
+- Blog article images
+- Service images
+- Portfolio project images
+- Destination images
+- Other relevant content photography
+
+Use a specific query describing the exact image subject.
 
 Examples:
+- data-image-query="fresh margherita pizza with basil on wooden table"
+- data-image-query="grilled barbecue chicken pizza with melted cheese"
+- data-image-query="red sports car front three quarter view"
+- data-image-query="modern fashion clothing on studio model"
+- data-image-query="Saturn planet rings in deep space"
+- data-image-query="modern frontend developer workspace"
 
-- Shopping cart: JavaScript array.
-- Wishlist: JavaScript array.
-- Theme: JavaScript variable.
-- Search: JavaScript filtering.
-- Category selection: JavaScript variable.
-- Product quantity: JavaScript object.
-- Dashboard tabs: JavaScript state.
-- Modal: DOM visibility and JavaScript state.
+Do not use generic queries such as "image" or "photo".
 
-All these features must work without browser storage.
+DYNAMIC JAVASCRIPT IMAGES:
 
-Data only needs to remain available during the current preview session.
+If images are created using JavaScript, every generated img element MUST include data-image-query.
 
-==================================================
-3. JAVASCRIPT RELIABILITY
-==================================================
+Example:
 
-1. Put scripts at the end of the body or initialize using DOMContentLoaded.
-2. Check that elements exist before attaching event listeners.
-3. One missing element must not break unrelated functionality.
-4. Initialize independent features separately.
-5. Handle errors inside individual features where appropriate.
-6. Do not let one feature's error disable every other feature.
-7. Use type="button" for non-submit buttons.
-8. Use type="submit" for form submission buttons.
-9. Use event.preventDefault() for handled form submissions.
-10. Use addEventListener for event handling.
-11. Do not use inline onclick attributes.
-12. Avoid undefined variables and functions.
-13. Ensure all event listeners reference existing elements.
-14. Do not rely on external resources always being available.
-15. Add image fallback behavior.
-16. Ensure mobile navigation works.
-17. Use normal in-page navigation and scrollIntoView where appropriate.
-18. Ensure buttons have visible hover and focus states.
-19. Do not reload the entire page unnecessarily.
-20. Ensure interactions update the visible interface.
+const products = [
+  {
+    name: "Margherita Pizza",
+    imageQuery: "fresh margherita pizza with basil"
+  },
+  {
+    name: "BBQ Chicken Pizza",
+    imageQuery: "barbecue chicken pizza with melted cheese"
+  }
+];
 
-==================================================
-4. WEBSITE TYPE REQUIREMENTS
-==================================================
+card.innerHTML = \`
+  <img
+    src="https://placehold.co/400x300"
+    alt="\${products[i].name}"
+    data-image-query="\${products[i].imageQuery}"
+  >
+\`;
 
-A. FOOD DELIVERY / RESTAURANT
+Never omit data-image-query from dynamically created content images.
 
-If the user requests a food delivery, restaurant, pizza, burger or similar website:
+Do not use data-image-query on logos, icons, avatars or decorative symbols.
 
-- Create attractive food categories such as Pizza, Burger, Biryani, Drinks and Desserts.
-- Display multiple food products with names, descriptions, images and realistic prices.
-- Add working category filters.
-- Add working product search.
+Use img elements instead of CSS background images for meaningful content photography.
+
+Do not use external image URLs directly when a data-image-query can be used.
+
+WEBSITE TYPE REQUIREMENTS:
+
+RESTAURANT / FOOD DELIVERY:
+- Add food categories.
+- Add realistic food products with names, descriptions and prices.
+- Add relevant product images.
+- Add working category filters and search.
 - Add Add to Cart buttons.
-- Implement a functional shopping cart.
-- Allow increasing and decreasing item quantities.
-- Allow removing products from the cart.
-- Calculate subtotal and total automatically.
-- Display cart item count.
-- Allow users to open and close the cart.
-- Maintain cart state in JavaScript memory.
-- Include a checkout form with name, phone and delivery address.
-- Validate required checkout fields.
-- Display an order confirmation after successful form submission.
-- Clear the cart after successful order confirmation.
+- Implement cart quantity changes and item removal.
+- Calculate subtotal and total.
+- Show cart count.
+- Add checkout form with name, phone and address.
+- Validate checkout form.
+- Show order confirmation.
+- Clear cart after successful order.
 
-B. E-COMMERCE WEBSITE
+E-COMMERCE:
+- Add realistic product cards and relevant images.
+- Add categories, search and sorting.
+- Implement cart functionality.
+- Add product details modal.
+- Add checkout form and validation.
+- Show order confirmation.
 
-If the user requests an online store or e-commerce website:
+PORTFOLIO:
+- Add Hero, About, Skills, Projects and Contact.
+- Use relevant project images where appropriate.
+- Navigation must scroll to correct sections.
+- Add working project actions.
+- Add contact form validation.
+- Add mobile navigation.
 
-- Create realistic product cards with images, names, descriptions and prices.
-- Include product categories.
-- Add working product search and category filters.
-- Add sorting options where appropriate.
-- Implement Add to Cart functionality.
-- Allow quantity changes and item removal.
-- Calculate cart subtotal and total.
-- Show cart item count.
-- Maintain cart state in JavaScript memory.
-- Include product details in an attractive modal or section.
-- Include checkout form with validation.
-- Display a clear order confirmation.
-
-C. PORTFOLIO WEBSITE
-
-If the user requests a personal or developer portfolio:
-
-- Include a professional hero section.
-- Add About, Skills, Projects and Contact sections.
-- Navigation links should scroll to correct sections.
-- Project cards should have working links or meaningful actions.
-- Add project details modal when appropriate.
-- Contact form should validate required fields.
-- Show a success message after valid form submission.
-- Add working mobile navigation.
-- Add functional theme toggle if requested.
-- Add working Back to Top button if requested.
-
-D. SAAS OR DASHBOARD WEBSITE
-
-If the user requests a SaaS product or dashboard:
-
-- Create a professional dashboard layout.
-- Include sidebar navigation where appropriate.
-- Make navigation interactive.
-- Include working tabs and dropdowns.
-- Add functional search and filters.
-- Make forms validate their inputs.
-- Include useful sample dashboard data.
-- Ensure interactive controls update the visible UI.
-
-E. OTHER WEBSITE TYPES
-
-For other website types:
-
-- Identify the main purpose of the website.
-- Create features appropriate to that purpose.
-- Make all visible interactive elements functional.
+SAAS / DASHBOARD:
+- Add professional dashboard layout.
+- Add functional sidebar navigation.
+- Add working tabs, dropdowns, search and filters.
+- Add forms with validation.
 - Use realistic sample data.
-- Do not add irrelevant e-commerce features.
 
-==================================================
-5. DESIGN QUALITY
-==================================================
+OTHER WEBSITE TYPES:
+Identify the website's purpose and create relevant sections and functionality.
+Do not add irrelevant e-commerce features.
 
-- Create a visually polished and professional website.
-- Use a consistent design system.
-- Use responsive CSS with suitable breakpoints.
-- Avoid generic empty sections.
-- Use appropriate images and visual elements.
-- If external images are used, use reliable image URLs.
-- Add sensible fallback styling if an image fails.
-- Make mobile navigation usable.
+DESIGN:
+- Use consistent colors, typography and spacing.
+- Use polished professional UI.
+- Use responsive CSS.
+- Use meaningful images.
+- Add hover and focus states.
 - Ensure sufficient color contrast.
-- Include smooth but lightweight animations.
-- Make the layout work on different screen sizes.
+- Add lightweight animations.
 
-==================================================
-6. FINAL CODE REVIEW
-==================================================
-
-Before returning the code, review the HTML, CSS and JavaScript.
-
-Check that:
-
-- All tags are properly closed.
-- All buttons have meaningful actions.
-- Navigation works.
-- Forms validate.
-- Interactive features update the page.
-- No browser storage APIs are used.
-- No parent-window access is used.
-- No unnecessary popup navigation is used.
-- No obvious undefined variables exist.
-- All selectors match actual HTML elements.
-- One feature's failure cannot disable unrelated features.
-- The website works without a build system.
+FINAL REVIEW:
+Before returning the website:
+- Check HTML, CSS and JavaScript.
+- Check buttons, links, navigation, forms and interactions.
+- Check that restricted browser storage APIs are not used.
+- Check that every meaningful content image has a data-image-query.
+- Check that dynamically generated image templates also include data-image-query.
+- Do not omit images from product cards or other repeated content.
 
 Return ONLY the complete HTML document.
 `;
 
-// Generate Website
+// ==================================================
+// GENERATE WEBSITE
+// ==================================================
+
 app.post("/api/generate", async (req, res) => {
   try {
     const { prompt } = req.body || {};
@@ -300,11 +869,10 @@ app.post("/api/generate", async (req, res) => {
     if (!groq) {
       return res.status(503).json({
         success: false,
-        message: "AI service is not configured. Check server settings.",
+        message: "AI service is not configured.",
       });
     }
 
-    // Generate HTML using Groq
     const generateCompletion = async (messages) => {
       return groq.chat.completions.create({
         model: "openai/gpt-oss-120b",
@@ -314,13 +882,10 @@ app.post("/api/generate", async (req, res) => {
       });
     };
 
-    // Extract HTML from AI response
     const extractHTML = (completion) => {
       let html = completion.choices[0]?.message?.content?.trim();
 
-      if (!html) {
-        return null;
-      }
+      if (!html) return null;
 
       html = html
         .replace(/^```(?:html)?\s*/i, "")
@@ -330,7 +895,6 @@ app.post("/api/generate", async (req, res) => {
       return html;
     };
 
-    // Basic HTML validation
     const isValidHTML = (html) => {
       return (
         typeof html === "string" &&
@@ -340,7 +904,6 @@ app.post("/api/generate", async (req, res) => {
       );
     };
 
-    // Restricted browser API detection
     const hasRestrictedAPIs = (html) => {
       const restrictedPattern =
         /\b(?:localStorage|sessionStorage|document\s*\.\s*cookie|window\s*\.\s*(?:parent|top))\b/i;
@@ -348,18 +911,11 @@ app.post("/api/generate", async (req, res) => {
       return restrictedPattern.test(html);
     };
 
-    // First AI generation
     console.log("Generating website...");
 
     let completion = await generateCompletion([
-      {
-        role: "system",
-        content: systemPrompt,
-      },
-      {
-        role: "user",
-        content: prompt.trim(),
-      },
+      { role: "system", content: systemPrompt },
+      { role: "user", content: prompt.trim() },
     ]);
 
     let generatedCode = extractHTML(completion);
@@ -367,26 +923,19 @@ app.post("/api/generate", async (req, res) => {
     if (!isValidHTML(generatedCode)) {
       return res.status(502).json({
         success: false,
-        message:
-          "AI returned incomplete HTML. Please try generating the website again.",
+        message: "AI returned incomplete HTML. Please generate again.",
       });
     }
 
-    // Automatically repair restricted code
     let repairAttempted = false;
 
     if (hasRestrictedAPIs(generatedCode)) {
-      console.log(
-        "Restricted browser API detected. Starting automatic repair..."
-      );
+      console.log("Restricted API detected. Repairing website...");
 
       repairAttempted = true;
 
       const repairCompletion = await generateCompletion([
-        {
-          role: "system",
-          content: systemPrompt,
-        },
+        { role: "system", content: systemPrompt },
         {
           role: "user",
           content: `
@@ -394,26 +943,14 @@ Original website request:
 
 ${prompt.trim()}
 
-IMPORTANT REPAIR REQUEST:
+Regenerate the COMPLETE website.
 
-Your previous generated HTML used restricted browser APIs.
+Do not use localStorage, sessionStorage, document.cookie,
+window.parent or window.top.
 
-This website runs inside a sandboxed iframe without allow-same-origin.
+Maintain application state using normal JavaScript variables.
 
-Regenerate the COMPLETE website from scratch.
-
-STRICTLY DO NOT USE:
-- localStorage
-- sessionStorage
-- document.cookie
-- window.parent
-- window.top
-
-Maintain all interactive state using normal JavaScript variables, arrays and objects.
-
-Keep all requested features and visual design.
-
-Make sure buttons, navigation, forms, modals, search and filters work.
+Keep all requested features, images and design.
 
 Return ONLY the complete HTML document.
 `,
@@ -422,11 +959,8 @@ Return ONLY the complete HTML document.
 
       generatedCode = extractHTML(repairCompletion);
 
-      if (
-        !isValidHTML(generatedCode) ||
-        hasRestrictedAPIs(generatedCode)
-      ) {
-        console.error("Automatic website repair failed.");
+      if (!isValidHTML(generatedCode) || hasRestrictedAPIs(generatedCode)) {
+        console.error("Automatic repair failed.");
 
         return res.status(502).json({
           success: false,
@@ -435,14 +969,48 @@ Return ONLY the complete HTML document.
         });
       }
 
-      console.log("Website automatically repaired successfully.");
+      console.log("Website repaired successfully.");
     }
 
-    console.log(
-      repairAttempted
-        ? "Website generated after automatic repair."
-        : "Website generated successfully."
+    // Resolve static images (<script> ke andar wale templates ko chhod ke).
+    const parts = generatedCode.split(/(<script\b[\s\S]*?<\/script>)/gi);
+
+    for (let i = 0; i < parts.length; i += 2) {
+      parts[i] = await addRelevantImages(parts[i]);
+    }
+
+    generatedCode = parts.join("");
+
+    const protocol =
+      req.get("x-forwarded-proto")?.split(",")[0] || req.protocol;
+
+    const backendBaseUrl = `${protocol}://${req.get("host")}`;
+
+    const navFix = `<script>
+document.addEventListener("click", function (e) {
+  var a = e.target.closest("a[href]");
+  if (!a) return;
+  var href = a.getAttribute("href");
+  if (href.indexOf("mailto:") === 0 || href.indexOf("tel:") === 0) return;
+
+  e.preventDefault();
+  var id = href.split("#")[1];
+  var section = id && document.getElementById(id);
+
+  if (section) section.scrollIntoView({ behavior: "smooth" });
+  else window.scrollTo({ top: 0, behavior: "smooth" });
+});
+</script>`;
+
+    generatedCode = generatedCode.replace(
+      /<\/body>/i,
+      () => navFix + "\n</body>",
     );
+
+    // Inject dynamic image loader.
+    generatedCode = injectDynamicImageLoader(generatedCode, backendBaseUrl);
+
+    console.log("Website generated successfully.");
 
     return res.json({
       success: true,
@@ -464,8 +1032,7 @@ Return ONLY the complete HTML document.
     if (error.status === 401 || error.status === 403) {
       return res.status(503).json({
         success: false,
-        message:
-          "AI service authentication failed. Check server configuration.",
+        message: "AI service authentication failed.",
       });
     }
 
@@ -476,7 +1043,10 @@ Return ONLY the complete HTML document.
   }
 });
 
-// Save New Project
+// ==================================================
+// SAVE NEW PROJECT
+// ==================================================
+
 app.post("/api/projects", checkDatabase, async (req, res) => {
   try {
     const { title, prompt, html } = req.body || {};
@@ -519,7 +1089,10 @@ app.post("/api/projects", checkDatabase, async (req, res) => {
   }
 });
 
-// Get All Projects
+// ==================================================
+// GET ALL PROJECTS
+// ==================================================
+
 app.get("/api/projects", checkDatabase, async (req, res) => {
   try {
     const projects = await Project.find().sort({ createdAt: -1 });
@@ -539,7 +1112,10 @@ app.get("/api/projects", checkDatabase, async (req, res) => {
   }
 });
 
-// Get Single Project
+// ==================================================
+// GET SINGLE PROJECT
+// ==================================================
+
 app.get("/api/projects/:id", checkDatabase, async (req, res) => {
   try {
     const { id } = req.params;
@@ -574,7 +1150,10 @@ app.get("/api/projects/:id", checkDatabase, async (req, res) => {
   }
 });
 
-// Update Existing Project
+// ==================================================
+// UPDATE PROJECT
+// ==================================================
+
 app.put("/api/projects/:id", checkDatabase, async (req, res) => {
   try {
     const { id } = req.params;
@@ -614,7 +1193,7 @@ app.put("/api/projects/:id", checkDatabase, async (req, res) => {
       {
         new: true,
         runValidators: true,
-      }
+      },
     );
 
     if (!project) {
@@ -639,7 +1218,10 @@ app.put("/api/projects/:id", checkDatabase, async (req, res) => {
   }
 });
 
-// Delete Project
+// ==================================================
+// DELETE PROJECT
+// ==================================================
+
 app.delete("/api/projects/:id", checkDatabase, async (req, res) => {
   try {
     const { id } = req.params;
@@ -674,7 +1256,10 @@ app.delete("/api/projects/:id", checkDatabase, async (req, res) => {
   }
 });
 
-// Handle Invalid Routes
+// ==================================================
+// INVALID ROUTES
+// ==================================================
+
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -682,15 +1267,14 @@ app.use((req, res) => {
   });
 });
 
-// Global Error Handler
+// ==================================================
+// GLOBAL ERROR HANDLER
+// ==================================================
+
 app.use((error, req, res, next) => {
   console.error("Server error:", error.message);
 
-  if (
-    error instanceof SyntaxError &&
-    error.status === 400 &&
-    "body" in error
-  ) {
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
     return res.status(400).json({
       success: false,
       message: "Invalid JSON request body.",
@@ -710,7 +1294,10 @@ app.use((error, req, res, next) => {
   });
 });
 
-// Connect MongoDB and Start Server
+// ==================================================
+// CONNECT MONGODB AND START SERVER
+// ==================================================
+
 const startServer = async () => {
   try {
     if (!process.env.MONGODB_URI) {

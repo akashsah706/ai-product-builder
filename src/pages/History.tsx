@@ -534,12 +534,12 @@ function History() {
                 </div>
 
                 <div className="flex items-center gap-2 text-xs text-gray-400">
-                  <Calendar size={14} />
+                  <Calendar size={10} />
                   <span>Created: {formatDate(project.createdAt)}</span>
                 </div>
 
                 <div className="flex items-center gap-2 text-xs text-gray-400">
-                  <Clock size={14} />
+                  <Clock size={10} />
                   <span>
                     Updated: {formatDate(project.updatedAt || project.createdAt)}
                   </span>
@@ -588,27 +588,24 @@ function History() {
           <div className="flex max-h-[95vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl dark:bg-gray-900">
 
             {/* Modal Header */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 p-4 dark:border-gray-800">
+             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-3 py-1 dark:border-gray-800">
               <div className="min-w-0">
-                <h2 className="truncate text-lg font-bold text-gray-900 dark:text-white">
+                <h2 className="truncate text-sm font-bold text-gray-900 dark:text-white">
                   {selectedProject.title}
                 </h2>
 
-                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  Created: {formatDate(selectedProject.createdAt)}
-                </p>
-
-                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  Updated: {formatDate(selectedProject.updatedAt || selectedProject.createdAt)}
+                <p className="text-[10px] leading-tight text-gray-500 dark:text-gray-400">
+                  Created: {formatDate(selectedProject.createdAt)} | Updated:{" "}
+                  {formatDate(selectedProject.updatedAt || selectedProject.createdAt)}
                 </p>
               </div>
 
               <button
                 onClick={closeProject}
-                className="rounded-lg p-2 text-gray-500 transition hover:bg-gray-100 dark:hover:bg-gray-800"
+                className=" hidden rounded-lg p-2 text-gray-500 transition hover:bg-gray-100 dark:hover:bg-gray-800"
                 title="Close"
               >
-                <X size={20} />
+                <X size={8} />
               </button>
             </div>
 
