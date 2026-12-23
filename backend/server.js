@@ -1,3 +1,4 @@
+
 const express = require("express");
 const cors = require("cors");
 const Groq = require("groq-sdk");
@@ -13,7 +14,19 @@ const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
   : null;
 
-app.use(cors());
+// ==================================================
+// MIDDLEWARE
+// ==================================================
+
+app.use(
+  cors({
+    origin: true,
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    maxAge: 86400,
+  }),
+);
+
 app.use(express.json({ limit: "10mb" }));
 
 // ==================================================
@@ -972,7 +985,7 @@ Return ONLY the complete HTML document.
       console.log("Website repaired successfully.");
     }
 
-    // Resolve static images (<script> ke andar wale templates ko chhod ke).
+    // Resolve static images (script templates ko chhod kar).
     const parts = generatedCode.split(/(<script\b[\s\S]*?<\/script>)/gi);
 
     for (let i = 0; i < parts.length; i += 2) {
@@ -1295,26 +1308,51 @@ app.use((error, req, res, next) => {
 });
 
 // ==================================================
-// CONNECT MONGODB AND START SERVER
+// START SERVER FIRST
 // ==================================================
 
-const startServer = async () => {
-  try {
-    if (!process.env.MONGODB_URI) {
-      throw new Error("MONGODB_URI is missing from the .env file.");
-    }
+const startServer = () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on port ${PORT}`);
+  });
 
-    await mongoose.connect(process.env.MONGODB_URI);
-
-    console.log("MongoDB connected successfully!");
-
-    app.listen(PORT, () => {
-      console.log(`Server running at http://localhost:${PORT}`);
-    });
-  } catch (error) {
-    console.error("Server startup failed:", error.message);
+  server.on("error", (error) => {
+    console.error("HTTP server error:", error.message);
     process.exit(1);
+  });
+
+  // MongoDB connection runs in the background.
+  connectDatabase();
+};
+
+// ==================================================
+// MONGODB CONNECTION WITH AUTOMATIC RETRY
+// ==================================================
+
+const connectDatabase = async () => {
+  while (mongoose.connection.readyState !== 1) {
+    try {
+      if (!process.env.MONGODB_URI) {
+        throw new Error("MONGODB_URI is missing.");
+      }
+
+      await mongoose.connect(process.env.MONGODB_URI, {
+        serverSelectionTimeoutMS: 10000,
+        connectTimeoutMS: 10000,
+      });
+
+      console.log("MongoDB connected successfully!");
+    } catch (error) {
+      console.error("MongoDB connection failed:", error.message);
+      console.log("Retrying MongoDB connection in 5 seconds...");
+
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
   }
 };
+
+// ==================================================
+// RUN SERVER
+// ==================================================
 
 startServer();
