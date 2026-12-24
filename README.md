@@ -1,108 +1,159 @@
 # AI Product Builder & Preview Studio
 
-An AI-powered website builder that transforms natural language prompts into website designs and HTML code. Generate, preview, edit, save, and manage website projects in one workspace.
+An AI-powered website builder that transforms simple text prompts into responsive and functional websites. Generate websites, preview them instantly, edit the generated code, and save your projects for future use.
 
-## Features
+## 🚀 Features
 
-- **AI Website Generation:** Generate websites using natural language prompts.
-- **Live Preview:** Preview generated websites instantly.
-- **Responsive Preview:** Switch between Desktop, Tablet, and Mobile views.
-- **Code Editor:** View and edit generated HTML code.
-- **Project Management:** Save, update, search, preview, and delete website projects.
-- **Project History:** Access previously generated websites.
-- **Dashboard:** View project statistics and recent projects.
-- **Dark & Light Mode:** Switch between workspace themes.
-- **Settings:** Manage workspace preferences and notifications.
-- **Database Integration:** Store and manage projects using MongoDB Atlas.
-- **Automatic Image Integration:** Search for relevant images based on website content.
-- **Image Search Fallback:** Try alternative search terms and image sources when an image is unavailable.
+### AI Website Generation
+- Generate complete websites using AI prompts.
+- Create responsive HTML, CSS, and JavaScript.
+- Generate different types of websites, including portfolios, landing pages, restaurants, e-commerce websites, and dashboards.
+- Generate realistic website content and functional interactions.
 
-## Tech Stack
+### Live Website Preview
+- Preview generated websites instantly.
+- Switch between Desktop, Tablet, and Mobile views.
+- View generated HTML in a separate Code tab.
+- Copy generated code.
+- Download generated websites as HTML files.
+
+### Automatic Image Integration
+- Automatically find relevant images based on website content.
+- Support images for products, food, hero sections, galleries, portfolios, and more.
+- Use dynamic image loading through `data-image-query`.
+- Automatically handle images generated inside JavaScript templates.
+- Use fallback image sources when the primary source is unavailable.
+
+### Project Management
+- Save generated websites to MongoDB.
+- View previously saved projects.
+- Open and edit existing projects.
+- Update project details.
+- Delete unwanted projects.
+- Search saved projects through the History page.
+
+### Dashboard
+- View total saved projects.
+- Access the website builder and project history.
+- Track project-related information.
+
+### User Interface
+- Modern and responsive dashboard.
+- Dark and Light themes.
+- Collapsible sidebar.
+- Responsive layout for different screen sizes.
+- Theme preference persists after refreshing the page.
+
+## 🛠️ Tech Stack
 
 ### Frontend
-
-- React
+- React 19
 - TypeScript
-- Tailwind CSS
+- Vite
+- Tailwind CSS 4
 - React Router
 - Lucide React
-- Vite
 
 ### Backend
-
 - Node.js
-- Express.js
+- Express.js 5
 - MongoDB
 - Mongoose
-- Groq AI API
+- Groq SDK
+- dotenv
+- CORS
+
+### AI
+- Groq API
+- Model: `openai/gpt-oss-120b`
 
 ### Image Sources
+- Unsplash API — Primary image source
+- Wikimedia Commons — Fallback image source
+- Openverse — Fallback image source
 
-- Openverse
-- Wikimedia Commons
+### Deployment
+- Vercel — Frontend hosting
+- Render — Backend hosting
+- MongoDB Atlas — Database hosting
 
-## Image Integration
+## 🖼️ Image Integration
 
-The application includes an automatic image search system that helps generated websites display images relevant to their content.
+The application includes an automatic image search and loading system.
 
-- Searches for images using descriptions generated for website content.
-- Uses Openverse as an image source.
-- Uses Wikimedia Commons as an alternative image source.
-- Supports automatic image loading in generated websites.
-- Uses image caching to reduce repeated searches.
-- Attempts alternative search terms when an exact search does not return an image.
-- Includes retry attempts for image requests.
+- Uses Unsplash API as the primary image source.
+- Uses Wikimedia Commons and Openverse as fallback sources.
+- Automatically searches for relevant images based on website content.
+- Supports dynamically generated images using `data-image-query`.
+- Uses in-memory image caching to reduce repeated API requests.
+- Generates alternative search queries when an exact match is unavailable.
+- Uses a request queue to manage image searches.
+- Includes cooldown handling for API rate limits.
+- Returns image attribution and source metadata when available.
 
-**Note:** Image availability and relevance depend on the search results and availability of external image sources. Some searches may not return a suitable image.
+**Note:** Image availability depends on external API availability, rate limits, and search results.
 
-## Project Structure
+## 📁 Project Structure
 
 ```text
 ai-product-builder/
+│
 ├── backend/
 │   ├── models/
 │   │   └── Project.js
+│   ├── .env
 │   ├── .gitignore
 │   ├── package.json
 │   └── server.js
 │
-├── public/
 ├── src/
 │   ├── components/
 │   ├── context/
 │   ├── pages/
-│   ├── assets/
+│   │   ├── Builder.tsx
+│   │   ├── History.tsx
+│   │   ├── Settings.tsx
+│   │   └── ...
 │   ├── App.tsx
+│   ├── main.tsx
 │   └── index.css
 │
-├── .gitignore
+├── public/
+├── index.html
 ├── package.json
+├── vite.config.ts
+├── tsconfig.json
 └── README.md
 ```
 
-## Installation & Setup
+## ⚙️ Installation & Setup
 
 ### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/akashsah706/ai-product-builder.git
+```
+
+### 2. Navigate to the Project
+
+```bash
 cd ai-product-builder
 ```
 
-### 2. Install Frontend Dependencies
+### 3. Install Frontend Dependencies
 
 ```bash
 npm install
 ```
 
-### 3. Install Backend Dependencies
+### 4. Install Backend Dependencies
 
 ```bash
 cd backend
 npm install
 ```
 
-### 4. Configure Environment Variables
+### 5. Configure Environment Variables
 
 Create a `.env` file inside the `backend` folder.
 
@@ -110,23 +161,28 @@ Create a `.env` file inside the `backend` folder.
 PORT=5000
 GROQ_API_KEY=your_groq_api_key
 MONGODB_URI=your_mongodb_connection_string
+UNSPLASH_ACCESS_KEY=your_unsplash_access_key
 ```
 
-Never share or commit your API keys or database credentials.
+Replace the placeholder values with your actual API keys and MongoDB connection string.
 
-### 5. Start the Backend
+**Important:** Never commit your `.env` file or expose your API keys publicly.
 
-From the backend folder:
+### 6. Start the Backend Server
+
+From the `backend` directory:
 
 ```bash
 npm run dev
 ```
 
-Backend runs at:
+Backend server:
 
-`http://localhost:5000`
+```text
+http://localhost:5000
+```
 
-### 6. Start the Frontend
+### 7. Start the Frontend
 
 Open another terminal in the project root:
 
@@ -134,38 +190,57 @@ Open another terminal in the project root:
 npm run dev
 ```
 
-Frontend runs at the local URL displayed by Vite, usually:
+Frontend application:
 
-`http://localhost:5173`
+```text
+http://localhost:5173
+```
 
-## Backend API
+## 🔌 Backend API Endpoints
+
+Base URL:
+
+```text
+http://localhost:5000
+```
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/api/health` | Check backend status |
+| GET | `/api/health` | Check backend and service status |
 | POST | `/api/generate` | Generate a website using AI |
-| GET | `/api/images?query=...` | Search for relevant images |
-| GET | `/api/projects` | Get all saved projects |
+| GET | `/api/projects` | Retrieve saved projects |
 | POST | `/api/projects` | Save a new project |
-| GET | `/api/projects/:id` | Get a specific project |
-| PUT | `/api/projects/:id` | Update a project |
-| DELETE | `/api/projects/:id` | Delete a project |
+| PUT | `/api/projects/:id` | Update an existing project |
+| DELETE | `/api/projects/:id` | Delete a saved project |
+| GET | `/api/images` | Search and retrieve relevant images |
 
-## Future Improvements
+## 🌐 Live Demo
 
-- User authentication and authorization
-- More website templates
-- Advanced visual editing
-- Improved image search and relevance
-- Additional export options
-- Production deployment
+**Frontend:**  
+https://ai-product-builder-nine.vercel.app/
 
-## Author
+**Backend:**  
+https://ai-product-builder-backend.onrender.com/
+
+**GitHub Repository:**  
+https://github.com/akashsah706/ai-product-builder
+
+## 🔮 Future Improvements
+
+- User authentication and personal workspaces.
+- More advanced website customization.
+- Additional AI models and generation options.
+- Improved image search and optimization.
+- Website export and deployment options.
+- More detailed project analytics.
+- Improved generated website editing experience.
+
+## 👨‍💻 Author
 
 **Akash Sah**
 
-GitHub: [@akashsah706](https://github.com/akashsah706)
+GitHub: https://github.com/akashsah706
 
-## License
+## 📄 License
 
-No license has been added yet.
+This project is currently developed as a personal project.
