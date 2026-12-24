@@ -1,4 +1,3 @@
-
 import { useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import {
@@ -39,7 +38,12 @@ interface ApiResponse {
   project?: Project;
 }
 
-const API_URL = "http://localhost:5000";
+const API_URL =
+  import.meta.env.VITE_API_URL ||
+  "https://ai-product-builder-backend.onrender.com";
+
+const fixHtml = (html: string) =>
+  html.replace(/http:\/\/localhost:5000/g, API_URL);
 
 async function readApiResponse(response: Response): Promise<ApiResponse> {
   const contentType = response.headers.get("content-type") || "";
@@ -87,7 +91,7 @@ function Builder() {
   const [activeTab, setActiveTab] = useState<"preview" | "code">("preview");
 
   const [generatedHtml, setGeneratedHtml] = useState<string | null>(
-    existingProject?.html ?? null,
+    existingProject ? fixHtml(existingProject.html) : null,
   );
 
   const [isGenerating, setIsGenerating] = useState(false);

@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const Groq = require("groq-sdk");
@@ -34,11 +33,26 @@ app.use(express.json({ limit: "10mb" }));
 // ==================================================
 
 const MAX_IMAGE_QUERIES_PER_WEBSITE = 30;
-const IMAGE_CACHE_TTL = 24 * 60 * 60 * 1000;
-const MAX_IMAGE_RETRIES = 2;
 
-const openverseCache = new Map();
-const commonsCache = new Map();
+const MAX_COMPLETION_TOKENS = Number(process.env.GROQ_MAX_TOKENS) || 8192;
+
+const IMAGE_CACHE_TTL = 24 * 60 * 60 * 1000;
+const FAILED_IMAGE_CACHE_TTL = 10 * 60 * 1000;
+
+const OPENVERSE_COOLDOWN = 15 * 60 * 1000;
+const WIKIMEDIA_COOLDOWN = 15 * 60 * 1000;
+
+const IMAGE_QUEUE_INTERVAL = 2500;
+
+const imageCache = new Map();
+const imageSearchInFlight = new Map();
+const queuedImageSearches = new Map();
+
+let openverseCooldownUntil = 0;
+let wikimediaCooldownUntil = 0;
+
+let imageQueue = Promise.resolve();
+let lastImageRequestAt = 0;
 
 // ==================================================
 // DATABASE CHECK
@@ -77,7 +91,41 @@ app.get("/api/health", (req, res) => {
 });
 
 // ==================================================
-// IMAGE HELPERS
+// IMAGE CACHE
+// ==================================================
+
+const getCachedImage = (key) => {
+  const cached = imageCache.get(key);
+
+  if (!cached) {
+    return { found: false, image: null };
+  }
+
+  const ttl = cached.image ? IMAGE_CACHE_TTL : FAILED_IMAGE_CACHE_TTL;
+
+  if (Date.now() - cached.savedAt < ttl) {
+    return { found: true, image: cached.image };
+  }
+
+  imageCache.delete(key);
+
+  return { found: false, image: null };
+};
+
+const saveCachedImage = (key, image) => {
+  imageCache.set(key, { image, savedAt: Date.now() });
+
+  if (imageCache.size > 2000) {
+    const oldestKey = imageCache.keys().next().value;
+
+    if (oldestKey) {
+      imageCache.delete(oldestKey);
+    }
+  }
+};
+
+// ==================================================
+// METADATA CLEANER
 // ==================================================
 
 const cleanMetadata = (value) => {
@@ -85,33 +133,12 @@ const cleanMetadata = (value) => {
 
   return String(value)
     .replace(/<[^>]*>/g, "")
-    .replace(/&amp;/g, "&")
     .replace(/&#39;/g, "'")
     .replace(/&quot;/g, '"')
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
     .trim();
-};
-
-const getCachedImage = (cache, key) => {
-  const cached = cache.get(key);
-
-  if (cached && Date.now() - cached.savedAt < IMAGE_CACHE_TTL) {
-    return cached.image;
-  }
-
-  if (cached) {
-    cache.delete(key);
-  }
-
-  return null;
-};
-
-const saveCachedImage = (cache, key, image) => {
-  cache.set(key, {
-    image,
-    savedAt: Date.now(),
-  });
 };
 
 // ==================================================
@@ -119,35 +146,42 @@ const saveCachedImage = (cache, key, image) => {
 // ==================================================
 
 const searchPexels = async (query) => {
-  if (!process.env.PEXELS_API_KEY) return null;
+  if (!process.env.PEXELS_API_KEY) {
+    return null;
+  }
 
   try {
-    const response = await fetch(
-      "https://api.pexels.com/v1/search?per_page=1&query=" +
-        encodeURIComponent(query),
-      {
-        headers: { Authorization: process.env.PEXELS_API_KEY },
-        signal: AbortSignal.timeout(10000),
-      },
-    );
+    const url = new URL("https://api.pexels.com/v1/search");
+
+    url.searchParams.set("query", query);
+    url.searchParams.set("per_page", "5");
+
+    const response = await fetch(url, {
+      headers: { Authorization: process.env.PEXELS_API_KEY },
+      signal: AbortSignal.timeout(10000),
+    });
 
     if (!response.ok) {
       console.warn("Pexels status:", response.status);
       return null;
     }
 
-    const photo = (await response.json()).photos?.[0];
-    if (!photo) return null;
+    const data = await response.json();
+    const photo = data.photos?.[0];
+
+    if (!photo?.src?.large) {
+      return null;
+    }
 
     return {
       url: photo.src.large,
-      thumbnail: photo.src.medium,
+      thumbnail: photo.src.medium || photo.src.large,
       title: photo.alt || query,
-      creator: photo.photographer,
+      creator: photo.photographer || "",
       license: "Pexels License",
       licenseVersion: "",
       licenseUrl: "https://www.pexels.com/license/",
-      sourceUrl: photo.url,
+      sourceUrl: photo.url || "",
       provider: "Pexels",
     };
   } catch (error) {
@@ -157,130 +191,95 @@ const searchPexels = async (query) => {
 };
 
 // ==================================================
-// OPENVERSE IMAGE SEARCH
-// ==================================================
-
-const searchOpenverseOnly = async (query) => {
-  const cacheKey = query.toLowerCase();
-  const cached = getCachedImage(openverseCache, cacheKey);
-
-  if (cached) return cached;
-
-  const url = new URL("https://api.openverse.org/v1/images/");
-
-  url.searchParams.set("q", query);
-  url.searchParams.set("page_size", "10");
-  url.searchParams.set("license", "cc0,pdm");
-
-  const controller = new AbortController();
-
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, 12000);
-
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        Accept: "application/json",
-      },
-    });
-
-    if (!response.ok) {
-      console.warn(`Openverse returned ${response.status}: ${query}`);
-      return null;
-    }
-
-    const data = await response.json();
-
-    const results = Array.isArray(data.results) ? data.results : [];
-
-    const item = results.find((result) => {
-      return typeof result.url === "string" && /^https:\/\//i.test(result.url);
-    });
-
-    if (!item) {
-      console.warn("Openverse found no usable image:", query);
-      return null;
-    }
-
-    const image = {
-      url: item.url,
-      thumbnail: item.thumbnail || item.url,
-      title: item.title || query,
-      creator: item.creator || "",
-      license: item.license || "",
-      licenseVersion: item.license_version || "",
-      licenseUrl: item.license_url || "",
-      sourceUrl: item.foreign_landing_url || "",
-      provider: "Openverse",
-    };
-
-    saveCachedImage(openverseCache, cacheKey, image);
-
-    return image;
-  } catch (error) {
-    console.warn("Openverse search error:", error.message);
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-};
-
-// ==================================================
 // WIKIMEDIA COMMONS IMAGE SEARCH
 // ==================================================
 
+const handleWikimediaError = (status, label) => {
+  if (status === 429) {
+    wikimediaCooldownUntil = Date.now() + WIKIMEDIA_COOLDOWN;
+    console.warn("Wikimedia rate limit reached. Cooling down for 15 minutes.");
+  } else {
+    console.warn(label, status);
+  }
+};
+
 const searchWikimediaCommons = async (query) => {
-  const cacheKey = query.toLowerCase();
-  const cached = getCachedImage(commonsCache, cacheKey);
-
-  if (cached) return cached;
-
-  const url = new URL("https://commons.wikimedia.org/w/api.php");
-
-  url.searchParams.set("action", "query");
-  url.searchParams.set("generator", "search");
-  url.searchParams.set("gsrsearch", query);
-  url.searchParams.set("gsrnamespace", "6");
-  url.searchParams.set("gsrlimit", "10");
-  url.searchParams.set("prop", "imageinfo");
-  url.searchParams.set("iiprop", "url|extmetadata|mime");
-  url.searchParams.set("iiurlwidth", "1000");
-  url.searchParams.set("format", "json");
-  url.searchParams.set("origin", "*");
-
-  const controller = new AbortController();
-
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, 15000);
+  if (Date.now() < wikimediaCooldownUntil) {
+    return null;
+  }
 
   try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "AIProductBuilder/1.0 (website image search)",
-      },
+    const searchUrl = new URL("https://commons.wikimedia.org/w/api.php");
+
+    searchUrl.searchParams.set("action", "query");
+    searchUrl.searchParams.set("list", "search");
+    searchUrl.searchParams.set("srsearch", `filetype:bitmap ${query}`);
+    searchUrl.searchParams.set("srnamespace", "6");
+    searchUrl.searchParams.set("srlimit", "10");
+    searchUrl.searchParams.set("format", "json");
+    searchUrl.searchParams.set("origin", "*");
+
+    const headers = {
+      Accept: "application/json",
+      "User-Agent": "AIProductBuilder/1.0 (website image search)",
+    };
+
+    const searchResponse = await fetch(searchUrl, {
+      headers,
+      signal: AbortSignal.timeout(12000),
     });
 
-    if (!response.ok) {
-      console.warn("Wikimedia returned status:", response.status);
+    if (!searchResponse.ok) {
+      handleWikimediaError(searchResponse.status, "Wikimedia search status:");
       return null;
     }
 
-    const data = await response.json();
+    const searchData = await searchResponse.json();
+    const results = searchData.query?.search || [];
 
-    const pages = Object.values(data.query?.pages || {});
+    if (!results.length) {
+      console.warn("Wikimedia found no files:", query);
+      return null;
+    }
+
+    const titles = results
+      .slice(0, 8)
+      .map((item) => item.title)
+      .join("|");
+
+    const imageUrl = new URL("https://commons.wikimedia.org/w/api.php");
+
+    imageUrl.searchParams.set("action", "query");
+    imageUrl.searchParams.set("titles", titles);
+    imageUrl.searchParams.set("prop", "imageinfo");
+    imageUrl.searchParams.set("iiprop", "url|extmetadata|mime|user");
+    imageUrl.searchParams.set("iiurlwidth", "1000");
+    imageUrl.searchParams.set("format", "json");
+    imageUrl.searchParams.set("origin", "*");
+
+    const imageResponse = await fetch(imageUrl, {
+      headers,
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!imageResponse.ok) {
+      handleWikimediaError(
+        imageResponse.status,
+        "Wikimedia image information status:",
+      );
+      return null;
+    }
+
+    const imageData = await imageResponse.json();
+    const pages = Object.values(imageData.query?.pages || {});
 
     const page = pages.find((item) => {
       const info = item.imageinfo?.[0];
 
       return (
         info &&
-        typeof info.url === "string" &&
-        /^https:\/\//i.test(info.url) &&
+        typeof (info.thumburl || info.url) === "string" &&
+        /^https:\/\//i.test(info.thumburl || info.url) &&
         /^image\/(jpeg|png|webp|gif)$/i.test(info.mime || "")
       );
     });
@@ -293,7 +292,9 @@ const searchWikimediaCommons = async (query) => {
     const info = page.imageinfo[0];
     const metadata = info.extmetadata || {};
 
-    const image = {
+    console.log("Wikimedia image found:", query);
+
+    return {
       url: info.thumburl || info.url,
       thumbnail: info.thumburl || info.url,
       title:
@@ -311,15 +312,71 @@ const searchWikimediaCommons = async (query) => {
           encodeURIComponent(page.title.replace(/ /g, "_")),
       provider: "Wikimedia Commons",
     };
-
-    saveCachedImage(commonsCache, cacheKey, image);
-
-    return image;
   } catch (error) {
     console.warn("Wikimedia search error:", error.message);
     return null;
-  } finally {
-    clearTimeout(timeout);
+  }
+};
+
+// ==================================================
+// OPENVERSE IMAGE SEARCH
+// ==================================================
+
+const searchOpenverseOnly = async (query) => {
+  if (Date.now() < openverseCooldownUntil) {
+    return null;
+  }
+
+  const url = new URL("https://api.openverse.org/v1/images/");
+
+  url.searchParams.set("q", query);
+  url.searchParams.set("page_size", "10");
+  url.searchParams.set("license", "cc0,pdm,by,by-sa");
+
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (response.status === 429) {
+      openverseCooldownUntil = Date.now() + OPENVERSE_COOLDOWN;
+      console.warn("Openverse rate limit reached. Cooling down for 15 minutes.");
+      return null;
+    }
+
+    if (!response.ok) {
+      console.warn(`Openverse returned ${response.status}: ${query}`);
+      return null;
+    }
+
+    const data = await response.json();
+    const results = Array.isArray(data.results) ? data.results : [];
+
+    const item = results.find(
+      (result) =>
+        typeof result.url === "string" && /^https:\/\//i.test(result.url),
+    );
+
+    if (!item) {
+      console.warn("Openverse found no usable image:", query);
+      return null;
+    }
+
+    return {
+      url: item.url,
+      thumbnail: item.thumbnail || item.url,
+      title: item.title || query,
+      creator: item.creator || "",
+      license: item.license || "",
+      licenseVersion: item.license_version || "",
+      licenseUrl: item.license_url || "",
+      sourceUrl: item.foreign_landing_url || "",
+      provider: "Openverse",
+    };
+  } catch (error) {
+    console.warn("Openverse search error:", error.message);
+    return null;
   }
 };
 
@@ -328,16 +385,15 @@ const searchWikimediaCommons = async (query) => {
 // ==================================================
 
 const buildImageSearchQueries = (query) => {
-  const original = String(query || "")
-    .trim()
-    .slice(0, 160);
+  const original = String(query || "").trim().slice(0, 160);
 
   const stopWords = new Set(
     (
-      "a an the with on in at of for and or by from showing featuring " +
-      "image photo picture view beautiful amazing large small big fresh " +
-      "delicious tasty premium modern professional high quality front " +
-      "side close up three quarter top down"
+      "a an the with on in at of for and or by from " +
+      "showing featuring image photo picture view beautiful " +
+      "amazing large small big fresh delicious tasty premium " +
+      "modern professional high quality front side close up " +
+      "three quarter top down"
     ).split(" "),
   );
 
@@ -350,34 +406,113 @@ const buildImageSearchQueries = (query) => {
   const candidates = [
     original,
     words.join(" "),
+    words.slice(0, 3).join(" "),
     words.slice(0, 2).join(" "),
-    words.slice(-2).join(" "),
+    words.slice(0, 1).join(" "),
   ];
 
-  return [...new Set(candidates.filter((item) => item.length >= 2))];
+  return [
+    ...new Set(
+      candidates.map((item) => item.trim()).filter((item) => item.length >= 2),
+    ),
+  ].slice(0, 4);
 };
 
 // ==================================================
-// AUTOMATIC IMAGE PROVIDER FALLBACK
+// MAIN IMAGE SEARCH WITH CACHE AND FALLBACK
 // ==================================================
 
-const searchOpenverseImage = async (query) => {
-  for (const searchQuery of buildImageSearchQueries(query)) {
-    console.log("Trying image search:", searchQuery);
+const searchImage = async (query) => {
+  const cacheKey = query.toLowerCase();
 
-    const image =
-      (await searchPexels(searchQuery)) ||
-      (await searchOpenverseOnly(searchQuery)) ||
-      (await searchWikimediaCommons(searchQuery));
+  const searchPromise = (async () => {
+    try {
+      for (const searchQuery of buildImageSearchQueries(query)) {
+        console.log("Trying image search:", searchQuery);
 
-    if (image) {
-      console.log(`Image found (${image.provider}):`, searchQuery);
-      return image;
+        const image =
+          (await searchPexels(searchQuery)) ||
+          (await searchWikimediaCommons(searchQuery)) ||
+          (await searchOpenverseOnly(searchQuery));
+
+        if (image) {
+          console.log(`Image found (${image.provider}):`, searchQuery);
+          saveCachedImage(cacheKey, image);
+          return image;
+        }
+      }
+
+      console.warn("No image found after all fallback searches:", query);
+      saveCachedImage(cacheKey, null);
+      return null;
+    } catch (error) {
+      console.error("Image search error:", error.message);
+      saveCachedImage(cacheKey, null);
+      return null;
+    } finally {
+      imageSearchInFlight.delete(cacheKey);
     }
+  })();
+
+  imageSearchInFlight.set(cacheKey, searchPromise);
+
+  return searchPromise;
+};
+
+// ==================================================
+// IMAGE REQUEST QUEUE
+// ==================================================
+
+const enqueueImageSearch = (query) => {
+  const cleanQuery = String(query || "").trim().slice(0, 160);
+
+  if (!cleanQuery) {
+    return Promise.resolve(null);
   }
 
-  console.warn("No image found after all fallback searches:", query);
-  return null;
+  const cacheKey = cleanQuery.toLowerCase();
+  const cached = getCachedImage(cacheKey);
+
+  if (cached.found) {
+    console.log("Image cache hit:", cleanQuery);
+    return Promise.resolve(cached.image);
+  }
+
+  if (imageSearchInFlight.has(cacheKey)) {
+    return imageSearchInFlight.get(cacheKey);
+  }
+
+  if (queuedImageSearches.has(cacheKey)) {
+    return queuedImageSearches.get(cacheKey);
+  }
+
+  const task = imageQueue.then(async () => {
+    const elapsed = Date.now() - lastImageRequestAt;
+
+    if (elapsed < IMAGE_QUEUE_INTERVAL) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, IMAGE_QUEUE_INTERVAL - elapsed);
+      });
+    }
+
+    lastImageRequestAt = Date.now();
+
+    console.log("Processing queued image:", cleanQuery);
+
+    return searchImage(cleanQuery);
+  });
+
+  queuedImageSearches.set(cacheKey, task);
+
+  imageQueue = task
+    .catch((error) => {
+      console.error("Image queue error:", error.message);
+    })
+    .finally(() => {
+      queuedImageSearches.delete(cacheKey);
+    });
+
+  return task;
 };
 
 // ==================================================
@@ -403,7 +538,7 @@ app.get("/api/images", async (req, res) => {
       });
     }
 
-    const image = await searchOpenverseImage(query);
+    const image = await enqueueImageSearch(query);
 
     return res.json({
       success: true,
@@ -421,97 +556,21 @@ app.get("/api/images", async (req, res) => {
 });
 
 // ==================================================
-// HTML ATTRIBUTE HELPERS
-// ==================================================
-
-const escapeAttribute = (value) => {
-  return String(value || "")
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-};
-
-// ==================================================
-// STATIC IMAGE LOADER
-// ==================================================
-
-const addRelevantImages = async (html) => {
-  const imageTags = [...html.matchAll(/<img\b[^>]*>/gi)];
-  const queries = [];
-
-  for (const match of imageTags) {
-    const queryMatch = match[0].match(
-      /\bdata-image-query\s*=\s*(["'])(.*?)\1/i,
-    );
-
-    if (queryMatch && queryMatch[2].trim()) {
-      queries.push(queryMatch[2].trim());
-    }
-  }
-
-  const uniqueQueries = [
-    ...new Map(queries.map((query) => [query.toLowerCase(), query])).values(),
-  ].slice(0, MAX_IMAGE_QUERIES_PER_WEBSITE);
-
-  const imageResults = new Map();
-
-  for (const query of uniqueQueries) {
-    const image = await searchOpenverseImage(query);
-    imageResults.set(query.toLowerCase(), image);
-  }
-
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
-    const queryMatch = tag.match(/\bdata-image-query\s*=\s*(["'])(.*?)\1/i);
-
-    if (!queryMatch) return tag;
-
-    const query = queryMatch[2].trim();
-    const image = imageResults.get(query.toLowerCase());
-
-    if (!image) return tag;
-
-    let updated = tag;
-    const imageUrl = escapeAttribute(image.url);
-
-    if (/\bsrc\s*=\s*(["']).*?\1/i.test(updated)) {
-      updated = updated.replace(
-        /\bsrc\s*=\s*(["']).*?\1/i,
-        `src="${imageUrl}"`,
-      );
-    } else {
-      updated = updated.replace(/^<img\b/i, `<img src="${imageUrl}"`);
-    }
-
-    updated = updated.replace(/\sdata-image-query\s*=\s*(["']).*?\1/i, "");
-
-    updated = updated.replace(
-      />$/,
-      ` data-image-source="${escapeAttribute(
-        image.sourceUrl,
-      )}" data-image-creator="${escapeAttribute(
-        image.creator,
-      )}" data-image-license="${escapeAttribute(
-        image.license,
-      )}" data-image-license-url="${escapeAttribute(
-        image.licenseUrl,
-      )}" data-image-provider="${escapeAttribute(image.provider)}">`,
-    );
-
-    if (!/\balt\s*=/i.test(updated)) {
-      updated = updated.replace(
-        /^<img\b/i,
-        `<img alt="${escapeAttribute(image.title)}"`,
-      );
-    }
-
-    return updated;
-  });
-};
-
-// ==================================================
 // DYNAMIC IMAGE LOADER
 // ==================================================
+
+// Inserts code before the LAST </body>, so a "</body>" inside a JS string is safe.
+const insertBeforeBodyEnd = (html, code) => {
+  const matches = [...html.matchAll(/<\/body>/gi)];
+
+  if (!matches.length) {
+    return html + code;
+  }
+
+  const index = matches[matches.length - 1].index;
+
+  return html.slice(0, index) + code + "\n" + html.slice(index);
+};
 
 const injectDynamicImageLoader = (html, backendBaseUrl) => {
   const script = `
@@ -521,86 +580,76 @@ const injectDynamicImageLoader = (html, backendBaseUrl) => {
 
   const API_BASE = ${JSON.stringify(backendBaseUrl)};
   const MAX_QUERIES = ${MAX_IMAGE_QUERIES_PER_WEBSITE};
-  const MAX_RETRIES = ${MAX_IMAGE_RETRIES};
 
-  const processedImages = new WeakSet();
+  const processedImages = new WeakMap();
   const imageCache = new Map();
-  const searchedQueries = new Set();
+
+  let requestChain = Promise.resolve();
+
+  async function requestImage(query) {
+    try {
+      const response = await fetch(
+        API_BASE + "/api/images?query=" + encodeURIComponent(query),
+        { method: "GET", mode: "cors" }
+      );
+
+      if (!response.ok) {
+        throw new Error("Image request failed: " + response.status);
+      }
+
+      const data = await response.json();
+
+      return data && data.success && data.image && data.image.url
+        ? data.image
+        : null;
+    } catch (error) {
+      console.warn("Image loading failed:", query, error.message);
+      return null;
+    }
+  }
 
   function loadImage(img) {
     if (!(img instanceof HTMLImageElement)) return;
 
-    const query = img.getAttribute("data-image-query");
+    const query = (img.getAttribute("data-image-query") || "")
+      .trim()
+      .slice(0, 160);
 
-    if (!query || !query.trim()) return;
-    if (processedImages.has(img)) return;
+    if (!query) return;
 
-    const cleanQuery = query.trim().slice(0, 160);
-    const cacheKey = cleanQuery.toLowerCase();
+    const cacheKey = query.toLowerCase();
+
+    if (processedImages.get(img) === cacheKey) return;
 
     if (!imageCache.has(cacheKey)) {
-      if (
-        !searchedQueries.has(cacheKey) &&
-        searchedQueries.size >= MAX_QUERIES
-      ) {
-        console.warn("Image query limit reached:", cleanQuery);
+      if (imageCache.size >= MAX_QUERIES) {
+        console.warn("Image query limit reached:", query);
         return;
       }
 
-      searchedQueries.add(cacheKey);
+      const request = requestChain.then(function () {
+        return requestImage(query);
+      });
 
-      const request = (async function () {
-        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-          try {
-            const response = await fetch(
-              API_BASE +
-              "/api/images?query=" +
-              encodeURIComponent(cleanQuery),
-              { method: "GET", mode: "cors" }
-            );
-
-            if (!response.ok) {
-              throw new Error("Image request failed: " + response.status);
-            }
-
-            const data = await response.json();
-
-            if (data && data.success && data.image && data.image.url) {
-              return data.image;
-            }
-          } catch (error) {
-            console.warn(
-              "Image loading attempt failed:",
-              attempt + 1,
-              error.message
-            );
-          }
-
-          if (attempt < MAX_RETRIES) {
-            await new Promise(function (resolve) {
-              setTimeout(resolve, 1000 * (attempt + 1));
-            });
-          }
-        }
-
-        return null;
-      })();
-
+      requestChain = request;
       imageCache.set(cacheKey, request);
     }
 
-    processedImages.add(img);
+    processedImages.set(img, cacheKey);
 
     imageCache.get(cacheKey).then(function (image) {
-      if (!image || !image.url) {
-        console.warn("No image available for:", cleanQuery);
+      // The element may have been given a new query while we were waiting.
+      if (processedImages.get(img) !== cacheKey) return;
+
+      if (!image) {
+        console.warn("No image available for:", query);
         return;
       }
 
       img.src = image.url;
 
       if (!img.getAttribute("alt")) {
-        img.alt = image.title || cleanQuery;
+        img.alt = image.title || query;
       }
 
       const details = {
@@ -612,20 +661,18 @@ const injectDynamicImageLoader = (html, backendBaseUrl) => {
       };
 
       Object.keys(details).forEach(function (name) {
-        if (details[name]) img.setAttribute(name, details[name]);
+        if (details[name]) {
+          img.setAttribute(name, details[name]);
+        }
       });
 
+      processedImages.delete(img);
       img.removeAttribute("data-image-query");
     });
   }
 
   function scanImages(root) {
-    if (!root) return;
-
-    if (
-      root instanceof HTMLImageElement &&
-      root.hasAttribute("data-image-query")
-    ) {
+    if (root instanceof HTMLImageElement) {
       loadImage(root);
     }
 
@@ -645,12 +692,7 @@ const injectDynamicImageLoader = (html, backendBaseUrl) => {
               scanImages(node);
             }
           });
-        }
-
-        if (
-          mutation.type === "attributes" &&
-          mutation.target instanceof HTMLImageElement
-        ) {
+        } else {
           loadImage(mutation.target);
         }
       });
@@ -675,11 +717,7 @@ const injectDynamicImageLoader = (html, backendBaseUrl) => {
 </script>
 `;
 
-  if (/<\/body>/i.test(html)) {
-    return html.replace(/<\/body>/i, script + "\n</body>");
-  }
-
-  return html + script;
+  return insertBeforeBodyEnd(html, script);
 };
 
 // ==================================================
@@ -702,6 +740,7 @@ OUTPUT:
 8. Every visible button, link and interactive control must work.
 9. Do not leave TODO comments or unfinished sections.
 10. Use realistic content and data.
+11. Keep the code compact so the document is never cut off.
 
 SANDBOX COMPATIBILITY:
 
@@ -731,6 +770,9 @@ JAVASCRIPT RELIABILITY:
 - Add image fallback behavior.
 - Make navigation, forms, search, filters and modals functional.
 - Do not use inline onclick attributes.
+- For anchor links, never call querySelector("#").
+- Use document.getElementById() for section navigation.
+- Ignore href="#" links safely.
 
 IMAGE REQUIREMENTS — CRITICAL:
 
@@ -792,6 +834,10 @@ Do not use data-image-query on logos, icons, avatars or decorative symbols.
 Use img elements instead of CSS background images for meaningful content photography.
 
 Do not use external image URLs directly when a data-image-query can be used.
+
+Do not create your own image API loader or fetch requests to localhost.
+The platform automatically handles image loading using data-image-query.
+Do not add API_BASE, localhost:5000 or a separate image-loader script.
 
 WEBSITE TYPE REQUIREMENTS:
 
@@ -861,6 +907,29 @@ Return ONLY the complete HTML document.
 // GENERATE WEBSITE
 // ==================================================
 
+const generateCompletion = (messages) =>
+  groq.chat.completions.create({
+    model: "openai/gpt-oss-120b",
+    messages,
+    temperature: 0.2,
+    max_completion_tokens: MAX_COMPLETION_TOKENS,
+    reasoning_effort: "low",
+  });
+
+const extractHTML = (completion) => {
+  const content = completion.choices[0]?.message?.content || "";
+
+  // Ignore any text or code fences around the document.
+  const match = content.match(/<!doctype html[\s\S]*<\/html>/i);
+
+  return match ? match[0] : null;
+};
+
+const hasRestrictedAPIs = (html) =>
+  /\b(?:localStorage|sessionStorage|document\s*\.\s*cookie|window\s*\.\s*(?:parent|top|open))\b|target\s*=\s*["']?_blank/i.test(
+    html,
+  );
+
 app.post("/api/generate", async (req, res) => {
   try {
     const { prompt } = req.body || {};
@@ -886,141 +955,81 @@ app.post("/api/generate", async (req, res) => {
       });
     }
 
-    const generateCompletion = async (messages) => {
-      return groq.chat.completions.create({
-        model: "openai/gpt-oss-120b",
-        messages,
-        temperature: 0.2,
-        max_completion_tokens: 8192,
-      });
-    };
-
-    const extractHTML = (completion) => {
-      let html = completion.choices[0]?.message?.content?.trim();
-
-      if (!html) return null;
-
-      html = html
-        .replace(/^```(?:html)?\s*/i, "")
-        .replace(/\s*```$/, "")
-        .trim();
-
-      return html;
-    };
-
-    const isValidHTML = (html) => {
-      return (
-        typeof html === "string" &&
-        /<!doctype html/i.test(html) &&
-        /<html[\s>]/i.test(html) &&
-        /<\/html>/i.test(html)
-      );
-    };
-
-    const hasRestrictedAPIs = (html) => {
-      const restrictedPattern =
-        /\b(?:localStorage|sessionStorage|document\s*\.\s*cookie|window\s*\.\s*(?:parent|top))\b/i;
-
-      return restrictedPattern.test(html);
-    };
-
     console.log("Generating website...");
 
-    let completion = await generateCompletion([
+    const messages = [
       { role: "system", content: systemPrompt },
       { role: "user", content: prompt.trim() },
-    ]);
+    ];
 
+    let completion = await generateCompletion(messages);
     let generatedCode = extractHTML(completion);
-
-    if (!isValidHTML(generatedCode)) {
-      return res.status(502).json({
-        success: false,
-        message: "AI returned incomplete HTML. Please generate again.",
-      });
-    }
-
     let repairAttempted = false;
 
-    if (hasRestrictedAPIs(generatedCode)) {
-      console.log("Restricted API detected. Repairing website...");
+    // Retry once if the HTML is incomplete or uses restricted APIs.
+    if (!generatedCode || hasRestrictedAPIs(generatedCode)) {
+      console.log(
+        "Retrying. Finish reason:",
+        completion.choices[0]?.finish_reason,
+      );
 
       repairAttempted = true;
 
-      const repairCompletion = await generateCompletion([
-        { role: "system", content: systemPrompt },
+      completion = await generateCompletion([
+        ...messages,
         {
           role: "user",
-          content: `
-Original website request:
-
-${prompt.trim()}
-
-Regenerate the COMPLETE website.
-
-Do not use localStorage, sessionStorage, document.cookie,
-window.parent or window.top.
-
-Maintain application state using normal JavaScript variables.
-
-Keep all requested features, images and design.
-
-Return ONLY the complete HTML document.
-`,
+          content:
+            "Generate the COMPLETE website again. Keep the code short enough to finish. " +
+            "Do not use localStorage, sessionStorage, document.cookie, window.parent, " +
+            'window.top, window.open or target="_blank". Return ONLY the HTML document.',
         },
       ]);
 
-      generatedCode = extractHTML(repairCompletion);
+      generatedCode = extractHTML(completion);
 
-      if (!isValidHTML(generatedCode) || hasRestrictedAPIs(generatedCode)) {
-        console.error("Automatic repair failed.");
+      if (!generatedCode || hasRestrictedAPIs(generatedCode)) {
+        console.error(
+          "Retry failed. Finish reason:",
+          completion.choices[0]?.finish_reason,
+        );
 
         return res.status(502).json({
           success: false,
           message:
-            "AI could not generate compatible website code. Please try again.",
+            "AI could not generate complete, compatible code. Try a shorter request.",
         });
       }
-
-      console.log("Website repaired successfully.");
     }
-
-    // Resolve static images (script templates ko chhod kar).
-    const parts = generatedCode.split(/(<script\b[\s\S]*?<\/script>)/gi);
-
-    for (let i = 0; i < parts.length; i += 2) {
-      parts[i] = await addRelevantImages(parts[i]);
-    }
-
-    generatedCode = parts.join("");
 
     const protocol =
       req.get("x-forwarded-proto")?.split(",")[0] || req.protocol;
 
     const backendBaseUrl = `${protocol}://${req.get("host")}`;
 
+    generatedCode = generatedCode.replace(
+      /https?:\/\/(?:localhost|127\.0\.0\.1):5000/gi,
+      () => backendBaseUrl,
+    );
+
     const navFix = `<script>
 document.addEventListener("click", function (e) {
   var a = e.target.closest("a[href]");
   if (!a) return;
+
   var href = a.getAttribute("href");
-  if (href.indexOf("mailto:") === 0 || href.indexOf("tel:") === 0) return;
+  if (!href || href.charAt(0) !== "#") return;
 
   e.preventDefault();
-  var id = href.split("#")[1];
-  var section = id && document.getElementById(id);
 
+  var section = document.getElementById(href.slice(1));
   if (section) section.scrollIntoView({ behavior: "smooth" });
-  else window.scrollTo({ top: 0, behavior: "smooth" });
 });
 </script>`;
 
-    generatedCode = generatedCode.replace(
-      /<\/body>/i,
-      () => navFix + "\n</body>",
-    );
+    generatedCode = insertBeforeBodyEnd(generatedCode, navFix);
 
-    // Inject dynamic image loader.
+    // Images load in the browser, so this response is not delayed by image search.
     generatedCode = injectDynamicImageLoader(generatedCode, backendBaseUrl);
 
     console.log("Website generated successfully.");
@@ -1039,6 +1048,13 @@ document.addEventListener("click", function (e) {
       return res.status(429).json({
         success: false,
         message: "AI request limit reached. Please try again later.",
+      });
+    }
+
+    if (error.status === 413) {
+      return res.status(413).json({
+        success: false,
+        message: "AI request is too large for the current Groq plan.",
       });
     }
 
@@ -1065,10 +1081,8 @@ app.post("/api/projects", checkDatabase, async (req, res) => {
     const { title, prompt, html } = req.body || {};
 
     if (
-      !prompt ||
       typeof prompt !== "string" ||
       !prompt.trim() ||
-      !html ||
       typeof html !== "string" ||
       !html.trim()
     ) {
@@ -1149,10 +1163,7 @@ app.get("/api/projects/:id", checkDatabase, async (req, res) => {
       });
     }
 
-    return res.json({
-      success: true,
-      project,
-    });
+    return res.json({ success: true, project });
   } catch (error) {
     console.error("Get project error:", error.message);
 
@@ -1180,13 +1191,10 @@ app.put("/api/projects/:id", checkDatabase, async (req, res) => {
     }
 
     if (
-      !title ||
       typeof title !== "string" ||
       !title.trim() ||
-      !prompt ||
       typeof prompt !== "string" ||
       !prompt.trim() ||
-      !html ||
       typeof html !== "string" ||
       !html.trim()
     ) {
@@ -1198,15 +1206,8 @@ app.put("/api/projects/:id", checkDatabase, async (req, res) => {
 
     const project = await Project.findByIdAndUpdate(
       id,
-      {
-        title: title.trim(),
-        prompt: prompt.trim(),
-        html,
-      },
-      {
-        new: true,
-        runValidators: true,
-      },
+      { title: title.trim(), prompt: prompt.trim(), html },
+      { new: true, runValidators: true },
     );
 
     if (!project) {
@@ -1287,7 +1288,11 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
   console.error("Server error:", error.message);
 
-  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+  if (
+    error instanceof SyntaxError &&
+    error.status === 400 &&
+    "body" in error
+  ) {
     return res.status(400).json({
       success: false,
       message: "Invalid JSON request body.",
@@ -1308,34 +1313,17 @@ app.use((error, req, res, next) => {
 });
 
 // ==================================================
-// START SERVER FIRST
-// ==================================================
-
-const startServer = () => {
-  const server = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on port ${PORT}`);
-  });
-
-  server.on("error", (error) => {
-    console.error("HTTP server error:", error.message);
-    process.exit(1);
-  });
-
-  // MongoDB connection runs in the background.
-  connectDatabase();
-};
-
-// ==================================================
 // MONGODB CONNECTION WITH AUTOMATIC RETRY
 // ==================================================
 
 const connectDatabase = async () => {
+  if (!process.env.MONGODB_URI) {
+    console.error("MONGODB_URI is missing. Project saving is disabled.");
+    return;
+  }
+
   while (mongoose.connection.readyState !== 1) {
     try {
-      if (!process.env.MONGODB_URI) {
-        throw new Error("MONGODB_URI is missing.");
-      }
-
       await mongoose.connect(process.env.MONGODB_URI, {
         serverSelectionTimeoutMS: 10000,
         connectTimeoutMS: 10000,
@@ -1352,7 +1340,20 @@ const connectDatabase = async () => {
 };
 
 // ==================================================
-// RUN SERVER
+// START SERVER
 // ==================================================
+
+const startServer = () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+
+  server.on("error", (error) => {
+    console.error("HTTP server error:", error.message);
+    process.exit(1);
+  });
+
+  connectDatabase();
+};
 
 startServer();

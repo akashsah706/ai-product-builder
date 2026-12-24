@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -20,7 +19,12 @@ import {
   CheckCircle2,
 } from "lucide-react";
 
-const API_URL = "http://localhost:5000";
+const API_URL =
+  import.meta.env.VITE_API_URL ||
+  "https://ai-product-builder-backend.onrender.com";
+
+const fixHtml = (html: string) =>
+  html.replace(/http:\/\/localhost:5000/g, API_URL);
 
 interface Project {
   _id: string;
@@ -125,7 +129,7 @@ function History() {
       .then((data) => {
         if (controller.signal.aborted) return;
 
-        setProjects(data);
+        setProjects(data.map((p) => ({ ...p, html: fixHtml(p.html) })));
         setError("");
       })
       .catch((err: unknown) => {
