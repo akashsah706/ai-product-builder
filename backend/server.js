@@ -189,7 +189,44 @@ const searchPexels = async (query) => {
     return null;
   }
 };
+const searchUnsplash = async (query) => {
+  const key = process.env.UNSPLASH_ACCESS_KEY;
+  if (!key) return null;
 
+  try {
+    const url = new URL("https://api.unsplash.com/search/photos");
+    url.searchParams.set("query", query);
+    url.searchParams.set("per_page", "1");
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Client-ID ${key}` },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      console.warn("Unsplash status:", response.status);
+      return null;
+    }
+
+    const photo = (await response.json()).results?.[0];
+    if (!photo) return null;
+
+    return {
+      url: photo.urls.regular,
+      thumbnail: photo.urls.small,
+      title: photo.alt_description || query,
+      creator: photo.user?.name || "",
+      license: "Unsplash License",
+      licenseVersion: "",
+      licenseUrl: "https://unsplash.com/license",
+      sourceUrl: photo.links?.html || "",
+      provider: "Unsplash",
+    };
+  } catch (error) {
+    console.warn("Unsplash error:", error.message);
+    return null;
+  }
+};
 // ==================================================
 // WIKIMEDIA COMMONS IMAGE SEARCH
 // ==================================================
@@ -341,7 +378,9 @@ const searchOpenverseOnly = async (query) => {
 
     if (response.status === 429) {
       openverseCooldownUntil = Date.now() + OPENVERSE_COOLDOWN;
-      console.warn("Openverse rate limit reached. Cooling down for 15 minutes.");
+      console.warn(
+        "Openverse rate limit reached. Cooling down for 15 minutes.",
+      );
       return null;
     }
 
@@ -385,7 +424,9 @@ const searchOpenverseOnly = async (query) => {
 // ==================================================
 
 const buildImageSearchQueries = (query) => {
-  const original = String(query || "").trim().slice(0, 160);
+  const original = String(query || "")
+    .trim()
+    .slice(0, 160);
 
   const stopWords = new Set(
     (
@@ -431,7 +472,7 @@ const searchImage = async (query) => {
         console.log("Trying image search:", searchQuery);
 
         const image =
-          (await searchPexels(searchQuery)) ||
+          (await searchUnsplash(searchQuery)) ||
           (await searchWikimediaCommons(searchQuery)) ||
           (await searchOpenverseOnly(searchQuery));
 
@@ -464,7 +505,9 @@ const searchImage = async (query) => {
 // ==================================================
 
 const enqueueImageSearch = (query) => {
-  const cleanQuery = String(query || "").trim().slice(0, 160);
+  const cleanQuery = String(query || "")
+    .trim()
+    .slice(0, 160);
 
   if (!cleanQuery) {
     return Promise.resolve(null);
@@ -1288,11 +1331,7 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
   console.error("Server error:", error.message);
 
-  if (
-    error instanceof SyntaxError &&
-    error.status === 400 &&
-    "body" in error
-  ) {
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
     return res.status(400).json({
       success: false,
       message: "Invalid JSON request body.",
